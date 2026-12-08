@@ -1,7 +1,8 @@
 import datetime
 import enum
 import logging
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from src.repository.crud.base import BaseCRUDRepository
@@ -16,6 +17,7 @@ from src.services.staff_roles import ALIASES
 from src.services.central_auth_service import (
     provision_or_invite_staff,
     revoke_provisioning,
+    deprovision_staff,
     compensate_central_role,
     record_durable_credential_reconciliation,
     derive_central_role,
@@ -35,7 +37,9 @@ class TeamDeleteStatus(str, enum.Enum):
 def format_access_role_display(role: str | None) -> str:
     cleaned = (role or "").strip().replace("_", " ").lower()
     cleaned = ALIASES.get(cleaned, cleaned)
-    if "creator" in cleaned or cleaned == "lead":
+    if cleaned == "lead":
+        return "Team Lead"
+    if "creator" in cleaned:
         return "Creator"
     elif cleaned in ("senior facilitator", "sr facilitator"):
         return "Sr Facilitator"
@@ -83,20 +87,32 @@ class TeamCRUDRepository(BaseCRUDRepository):
 
         team_ids = [team.id for team, _ in rows]
         team_purposes_map: dict[int, list[str]] = {t_id: [] for t_id in team_ids}
+        team_leads: dict[int, tuple[str | None, str | None]] = {}
         if team_ids:
-            mem_stmt = select(TeamMember.team_id, TeamMember.purposes).where(
-                TeamMember.team_id.in_(team_ids),
-                TeamMember.status == 'active'
+            mem_stmt = (
+                select(TeamMember, User)
+                .join(User, TeamMember.user_id == User.id)
+                .where(
+                    TeamMember.team_id.in_(team_ids),
+                    TeamMember.status == 'active',
+                )
+                .order_by(TeamMember.created_at.asc())
             )
             mem_result = await self.async_session.execute(mem_stmt)
-            for t_id, m_purposes in mem_result.all():
-                if isinstance(m_purposes, list):
-                    for p in m_purposes:
+            for member, user in mem_result.all():
+                t_id = member.team_id
+                if isinstance(member.purposes, list):
+                    for p in member.purposes:
                         if isinstance(p, str) and p.strip() and p.strip() not in team_purposes_map[t_id]:
                             team_purposes_map[t_id].append(p.strip())
+                clean_r = (member.access_role or "").lower()
+                is_lead_role = "lead" in clean_r or "creator" in clean_r
+                if t_id not in team_leads or is_lead_role:
+                    team_leads[t_id] = (user.name, user.email)
         
         teams = []
         for team, member_count in rows:
+            lead_name, lead_email = team_leads.get(team.id, (None, None))
             purposes = list(team_purposes_map.get(team.id, []))
             if team.description:
                 for part in team.description.split(","):
@@ -114,6 +130,10 @@ class TeamCRUDRepository(BaseCRUDRepository):
                 "memberCount": member_count,
                 "member_count": member_count,
                 "purposes": purposes,
+                "lead_name": lead_name,
+                "leadName": lead_name,
+                "lead_email": lead_email,
+                "leadEmail": lead_email,
                 "created_by_name": "Super Admin",
                 "createdByName": "Super Admin",
             })
@@ -184,17 +204,72 @@ class TeamCRUDRepository(BaseCRUDRepository):
         await self.async_session.commit()
         return True
 
+    async def _hard_delete_member_and_cleanup_user(
+        self,
+        member: TeamMember,
+        exclude_team_id: int | None = None,
+    ) -> None:
+        """Delete a team membership and erase the staff user from Samvaad DB and Central Auth if no longer needed."""
+        user_stmt = select(User).where(User.id == member.user_id)
+        user = (await self.async_session.execute(user_stmt)).scalar_one_or_none()
+
+        eligible_for_erasure = False
+        if user is not None and not (is_admin_user(user) or is_super_admin_user(user)):
+            other_stmt = select(func.count(TeamMember.id)).where(
+                TeamMember.user_id == user.id,
+                TeamMember.id != member.id,
+            )
+            if exclude_team_id is not None:
+                other_stmt = other_stmt.where(TeamMember.team_id != exclude_team_id)
+            other_count = (await self.async_session.execute(other_stmt)).scalar() or 0
+            eligible_for_erasure = other_count == 0
+
+        await self.async_session.delete(member)
+        await self.async_session.flush()
+
+        if eligible_for_erasure and user is not None:
+            preserved_due_to_fk = False
+            try:
+                async with self.async_session.begin_nested():
+                    await self.async_session.execute(delete(User).where(User.id == user.id))
+            except IntegrityError:
+                preserved_due_to_fk = True
+                logger.warning(
+                    "Preserving local user record user_id=%s (%s) due to existing historical references.",
+                    user.id,
+                    user.email,
+                )
+
+            await deprovision_staff(
+                email=user.email,
+                central_user_id=user.central_identity_id or user.student_id,
+            )
+
+            if preserved_due_to_fk:
+                # Clear stale central bindings so re-inviting this email later won't hit a reconciliation conflict.
+                user.student_id = None
+                user.central_identity_id = None
+
     async def permanent_delete_team(self, team_id: int) -> bool:
         stmt_team = select(Team).where(Team.id == team_id)
         result_team = await self.async_session.execute(stmt_team)
         team = result_team.scalar_one_or_none()
-        
+
         if not team:
             return False
-            
-        await self.async_session.delete(team)
-        await self.async_session.commit()
-        return True
+
+        members_stmt = select(TeamMember).where(TeamMember.team_id == team_id)
+        members = (await self.async_session.execute(members_stmt)).scalars().all()
+
+        try:
+            for member in members:
+                await self._hard_delete_member_and_cleanup_user(member, exclude_team_id=team_id)
+            await self.async_session.delete(team)
+            await self.async_session.commit()
+            return True
+        except Exception:
+            await self.async_session.rollback()
+            raise
 
     async def get_team_members(self, team_id: int, status: str = 'active') -> list[dict]:
         stmt = (
@@ -322,9 +397,15 @@ class TeamCRUDRepository(BaseCRUDRepository):
             # If the local user already has a student_id that conflicts with central_user_id, abort immediately.
             if user:
                 if user.student_id and user.student_id != central_user_id:
+                    logger.warning(
+                        "Central Auth reconciliation conflict for %s: local student_id=%s, central_user_id=%s",
+                        email_clean,
+                        user.student_id,
+                        central_user_id,
+                    )
                     raise CentralAuthReconciliationError(
-                        f"User with email '{email_clean}' is already linked to Central Auth ID '{user.student_id}', "
-                        f"which does not match provisioned ID '{central_user_id}'. Manual reconciliation required."
+                        f"This email ({email_clean}) is already linked to an older account. "
+                        "Please contact your administrator to update or unlink it before adding them."
                     )
                 if not user.student_id:
                     user.student_id = central_user_id
@@ -332,8 +413,15 @@ class TeamCRUDRepository(BaseCRUDRepository):
                 # Stable binding: the central account id is what sign-in resolves to, independent
                 # of email edits. A different existing binding needs administrator review.
                 if user.central_identity_id not in (None, central_user_id):
+                    logger.warning(
+                        "Central Auth identity conflict for %s: local central_identity_id=%s, central_user_id=%s",
+                        email_clean,
+                        user.central_identity_id,
+                        central_user_id,
+                    )
                     raise CentralAuthReconciliationError(
-                        f"User '{email_clean}' is bound to a different central identity. Manual reconciliation required."
+                        f"This email ({email_clean}) is already linked to an older account. "
+                        "Please contact your administrator to update or unlink it before adding them."
                     )
                 user.central_identity_id = central_user_id
 
@@ -495,10 +583,14 @@ class TeamCRUDRepository(BaseCRUDRepository):
         member = result.scalar_one_or_none()
         if not member:
             return False
-            
-        await self.async_session.delete(member)
-        await self.async_session.commit()
-        return True
+
+        try:
+            await self._hard_delete_member_and_cleanup_user(member)
+            await self.async_session.commit()
+            return True
+        except Exception:
+            await self.async_session.rollback()
+            raise
 
     async def update_team_member(
         self,
@@ -689,10 +781,29 @@ class TeamCRUDRepository(BaseCRUDRepository):
             "removedDate": member.removed_date,
         }
 
-    async def get_teams_summary(self) -> dict:
+    async def get_teams_summary(self, allowed_team_ids: set[int] | None = None) -> dict:
         """Fetch consolidated summary of teams, active members, role distribution, and team details."""
+        if allowed_team_ids is not None and not allowed_team_ids:
+            empty_dist = {
+                "creator": 0,
+                "sr_facilitator": 0,
+                "jr_facilitator": 0,
+                "team_member": 0,
+            }
+            return {
+                "total_teams": 0,
+                "totalTeams": 0,
+                "total_active_members": 0,
+                "totalActiveMembers": 0,
+                "role_distribution": empty_dist,
+                "roleDistribution": empty_dist,
+                "teams": [],
+            }
+
         # 1. Total active teams
         team_count_stmt = select(func.count(Team.id)).where(Team.status == "active")
+        if allowed_team_ids is not None:
+            team_count_stmt = team_count_stmt.where(Team.id.in_(allowed_team_ids))
         total_teams = (await self.async_session.execute(team_count_stmt)).scalar() or 0
 
         # 2. Total active members across active teams
@@ -701,6 +812,8 @@ class TeamCRUDRepository(BaseCRUDRepository):
             .join(Team, TeamMember.team_id == Team.id)
             .where(Team.status == "active", TeamMember.status == "active")
         )
+        if allowed_team_ids is not None:
+            member_count_stmt = member_count_stmt.where(Team.id.in_(allowed_team_ids))
         total_active_members = (await self.async_session.execute(member_count_stmt)).scalar() or 0
 
         # 3. Role distribution across active members in active teams
@@ -708,8 +821,10 @@ class TeamCRUDRepository(BaseCRUDRepository):
             select(TeamMember.access_role, func.count(TeamMember.id))
             .join(Team, TeamMember.team_id == Team.id)
             .where(Team.status == "active", TeamMember.status == "active")
-            .group_by(TeamMember.access_role)
         )
+        if allowed_team_ids is not None:
+            role_stmt = role_stmt.where(Team.id.in_(allowed_team_ids))
+        role_stmt = role_stmt.group_by(TeamMember.access_role)
         role_rows = (await self.async_session.execute(role_stmt)).all()
         role_dist = {
             "creator": 0,
@@ -729,9 +844,10 @@ class TeamCRUDRepository(BaseCRUDRepository):
             )
             .outerjoin(TeamMember, Team.id == TeamMember.team_id)
             .where(Team.status == "active")
-            .group_by(Team.id)
-            .order_by(Team.created_at.desc())
         )
+        if allowed_team_ids is not None:
+            teams_stmt = teams_stmt.where(Team.id.in_(allowed_team_ids))
+        teams_stmt = teams_stmt.group_by(Team.id).order_by(Team.created_at.desc())
         team_rows = (await self.async_session.execute(teams_stmt)).all()
         team_ids = [t.id for t, _ in team_rows]
 
