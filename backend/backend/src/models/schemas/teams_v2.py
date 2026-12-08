@@ -37,7 +37,19 @@ class TeamResponse(TeamBase):
     member_count: int = Field(0, alias="memberCount", description="Total active members in the team")
     created_at: datetime.datetime = Field(alias="createdAt")
     purposes: List[str] = Field(default_factory=list, description="Array of purposes")
+    lead_name: Optional[str] = Field(None, alias="leadName", description="Name of the team lead")
+    lead_email: Optional[str] = Field(None, alias="leadEmail", description="Email of the team lead")
     created_by_name: str = Field("Super Admin", alias="createdByName", description="Full name of the user who created the team")
+
+    @pydantic.computed_field(alias="lead_name")
+    @property
+    def lead_name_snake(self) -> Optional[str]:
+        return self.lead_name
+
+    @pydantic.computed_field(alias="lead_email")
+    @property
+    def lead_email_snake(self) -> Optional[str]:
+        return self.lead_email
 
     @pydantic.computed_field(alias="member_count")
     @property
@@ -127,6 +139,11 @@ class TeamMemberResponse(TeamMemberBase):
     purposes: List[str] = Field(default_factory=list)
     colleges: List[str] = Field(default_factory=list)
     domain: Optional[str] = None
+
+    @field_validator("purposes", "colleges", mode="before")
+    @classmethod
+    def none_list_to_empty(cls, v: list[str] | None) -> list[str]:
+        return [] if v is None else v
 
     @pydantic.computed_field(alias="user_id")
     @property

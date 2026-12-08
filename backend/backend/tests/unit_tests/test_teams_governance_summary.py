@@ -36,8 +36,8 @@ def test_categorize_role_mapping():
 
 def test_format_access_role_display():
     assert format_access_role_display("creator") == "Creator"
-    assert format_access_role_display("lead") == "Creator"
-    assert format_access_role_display("team lead") == "Creator"
+    assert format_access_role_display("lead") == "Team Lead"
+    assert format_access_role_display("team lead") == "Team Lead"
     assert format_access_role_display("sr facilitator") == "Sr Facilitator"
     assert format_access_role_display("senior facilitator") == "Sr Facilitator"
     assert format_access_role_display("jr facilitator") == "Jr Facilitator"

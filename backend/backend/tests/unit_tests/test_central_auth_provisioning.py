@@ -251,8 +251,10 @@ async def test_add_team_member_raises_reconciliation_conflict_for_mismatched_stu
         "src.repository.crud.team_v2.provision_or_invite_staff",
         new=AsyncMock(return_value="new-different-central-id"),
     ):
-        with pytest.raises(CentralAuthReconciliationError, match="Manual reconciliation required"):
+        with pytest.raises(CentralAuthReconciliationError, match="already linked to an older account") as exc_info:
             await repo.add_team_member(team_id=1, member_data=member_data)
+        assert "existing-old-central-id" not in str(exc_info.value)
+        assert "new-different-central-id" not in str(exc_info.value)
 
     # Verify no mutation was made to TeamMember and commit was NOT called
     assert mock_session.add.call_count == 0
@@ -969,3 +971,215 @@ def test_describe_unverified_token_handles_garbage():
     from src.api.dependencies.auth import _describe_unverified_token
 
     assert _describe_unverified_token("not-a-jwt") == "token not decodable"
+
+
+@pytest.mark.asyncio
+async def test_provision_or_invite_cross_product_raises_user_friendly_error(monkeypatch):
+    from src.config.manager import settings
+    from src.services.central_auth_service import (
+        CentralAuthCrossProductError,
+        provision_or_invite_staff,
+    )
+
+    monkeypatch.setattr(settings, "AUTH_SERVICE_BASE_URL", "http://auth.local")
+    monkeypatch.setattr(settings, "CENTRAL_PROFILE_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "SAMPARK_PRODUCT_UNIQUE_ID", "SAMVAAD_SAATHI")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 403
+    mock_resp.headers = {"content-type": "application/json"}
+    mock_resp.json.return_value = {
+        "isSuccess": False,
+        "errorMessage": (
+            "Existing user 'omer@gmail.com' does not belong to the calling product "
+            "'SAMVAAD_SAATHI'. Cross-account provisioning or modification is not permitted."
+        ),
+    }
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    mock_client.post = AsyncMock(return_value=mock_resp)
+
+    with patch("src.services.central_auth_service.httpx.AsyncClient", return_value=mock_client):
+        with pytest.raises(CentralAuthCrossProductError) as exc_info:
+            await provision_or_invite_staff(email="omer@gmail.com", name="Omer", role="STAFF")
+
+    msg = str(exc_info.value)
+    assert "already registered under another product" in msg
+    assert "Cross-account provisioning" not in msg
+
+
+@pytest.mark.asyncio
+async def test_deprovision_staff_sends_scoped_headers_and_handles_404(monkeypatch):
+    from src.config.manager import settings
+    from src.services.central_auth_service import deprovision_staff
+
+    monkeypatch.setattr(settings, "AUTH_SERVICE_BASE_URL", "http://auth.local")
+    monkeypatch.setattr(settings, "CENTRAL_PROFILE_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "SAMPARK_PRODUCT_UNIQUE_ID", "SAMVAAD_SAATHI")
+
+    mock_resp_200 = MagicMock()
+    mock_resp_200.status_code = 200
+    mock_resp_200.headers = {"content-type": "application/json"}
+    mock_resp_200.json.return_value = {"isSuccess": True, "data": {"action": "deleted"}}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    mock_client.post = AsyncMock(return_value=mock_resp_200)
+
+    with patch("src.services.central_auth_service.httpx.AsyncClient", return_value=mock_client), \
+         patch("src.securities.authorizations.access_revocation.set_access_revoked", new=AsyncMock()):
+        res = await deprovision_staff(email="staff@barabari.org", central_user_id="uuid-123")
+
+    assert res == {"action": "deleted"}
+    call_kwargs = mock_client.post.call_args
+    assert call_kwargs.args[0].endswith("/barabari-auth/api/auth/internal/v1/users/deprovision-staff")
+    assert call_kwargs.kwargs["headers"]["X-Internal-Api-Key"] == "test-key"
+    assert call_kwargs.kwargs["headers"]["X-Product-Unique-Id"] == "SAMVAAD_SAATHI"
+    assert call_kwargs.kwargs["json"]["email"] == "staff@barabari.org"
+    assert call_kwargs.kwargs["json"]["centralUserId"] == "uuid-123"
+
+    mock_resp_404 = MagicMock()
+    mock_resp_404.status_code = 404
+    mock_resp_404.headers = {"content-type": "application/json"}
+    mock_resp_404.json.return_value = {"isSuccess": False}
+    mock_client.post = AsyncMock(return_value=mock_resp_404)
+
+    with patch("src.services.central_auth_service.httpx.AsyncClient", return_value=mock_client):
+        res_404 = await deprovision_staff(email="gone@barabari.org")
+    assert res_404 == {"action": "not_found"}
+
+
+@pytest.mark.asyncio
+async def test_permanent_delete_member_erases_user_and_calls_deprovision():
+    from src.models.db.team_member import TeamMember
+    from src.models.db.user import User
+    from src.repository.crud.team_v2 import TeamCRUDRepository
+
+    member = TeamMember(id=5, team_id=1, user_id=42, access_role="member", status="deleted")
+    user = User(
+        id=42,
+        email="omer@gmail.com",
+        name="Omer",
+        password_hash="",
+        is_admin=False,
+        is_super_admin=False,
+        central_identity_id="central-uuid-42",
+    )
+
+    mock_member_res = MagicMock()
+    mock_member_res.scalar_one_or_none.return_value = member
+    mock_user_res = MagicMock()
+    mock_user_res.scalar_one_or_none.return_value = user
+    mock_count_res = MagicMock()
+    mock_count_res.scalar.return_value = 0
+
+    nested_ctx = AsyncMock()
+    nested_ctx.__aenter__ = AsyncMock(return_value=None)
+    nested_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    mock_session = AsyncMock()
+    mock_session.begin_nested = MagicMock(return_value=nested_ctx)
+    mock_session.execute = AsyncMock(
+        side_effect=[mock_member_res, mock_user_res, mock_count_res, MagicMock()]
+    )
+
+    repo = TeamCRUDRepository(async_session=mock_session)
+    with patch(
+        "src.repository.crud.team_v2.deprovision_staff",
+        new=AsyncMock(return_value={"action": "deleted"}),
+    ) as mock_deprov:
+        ok = await repo.permanent_delete_member(team_id=1, member_id=5)
+
+    assert ok is True
+    mock_session.delete.assert_awaited_once_with(member)
+    mock_deprov.assert_awaited_once_with(email="omer@gmail.com", central_user_id="central-uuid-42")
+    mock_session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_permanent_delete_member_preserves_user_when_in_other_team():
+    from src.models.db.team_member import TeamMember
+    from src.models.db.user import User
+    from src.repository.crud.team_v2 import TeamCRUDRepository
+
+    member = TeamMember(id=5, team_id=1, user_id=42, access_role="member", status="deleted")
+    user = User(
+        id=42,
+        email="shared@gmail.com",
+        name="Shared",
+        password_hash="",
+        is_admin=False,
+        is_super_admin=False,
+        central_identity_id="central-uuid-42",
+    )
+
+    mock_member_res = MagicMock()
+    mock_member_res.scalar_one_or_none.return_value = member
+    mock_user_res = MagicMock()
+    mock_user_res.scalar_one_or_none.return_value = user
+    mock_count_res = MagicMock()
+    mock_count_res.scalar.return_value = 1
+
+    mock_session = AsyncMock()
+    mock_session.execute = AsyncMock(
+        side_effect=[mock_member_res, mock_user_res, mock_count_res]
+    )
+
+    repo = TeamCRUDRepository(async_session=mock_session)
+    with patch("src.repository.crud.team_v2.deprovision_staff", new=AsyncMock()) as mock_deprov:
+        ok = await repo.permanent_delete_member(team_id=1, member_id=5)
+
+    assert ok is True
+    mock_session.delete.assert_awaited_once_with(member)
+    mock_deprov.assert_not_awaited()
+    mock_session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_permanent_delete_member_rolls_back_on_central_auth_failure():
+    from src.models.db.team_member import TeamMember
+    from src.models.db.user import User
+    from src.repository.crud.team_v2 import TeamCRUDRepository
+    from src.services.central_auth_service import CentralAuthProvisioningError
+
+    member = TeamMember(id=5, team_id=1, user_id=42, access_role="member", status="deleted")
+    user = User(
+        id=42,
+        email="omer@gmail.com",
+        name="Omer",
+        password_hash="",
+        is_admin=False,
+        is_super_admin=False,
+        central_identity_id="central-uuid-42",
+    )
+
+    mock_member_res = MagicMock()
+    mock_member_res.scalar_one_or_none.return_value = member
+    mock_user_res = MagicMock()
+    mock_user_res.scalar_one_or_none.return_value = user
+    mock_count_res = MagicMock()
+    mock_count_res.scalar.return_value = 0
+
+    nested_ctx = AsyncMock()
+    nested_ctx.__aenter__ = AsyncMock(return_value=None)
+    nested_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    mock_session = AsyncMock()
+    mock_session.begin_nested = MagicMock(return_value=nested_ctx)
+    mock_session.execute = AsyncMock(
+        side_effect=[mock_member_res, mock_user_res, mock_count_res, MagicMock()]
+    )
+
+    repo = TeamCRUDRepository(async_session=mock_session)
+    with patch(
+        "src.repository.crud.team_v2.deprovision_staff",
+        new=AsyncMock(side_effect=CentralAuthProvisioningError("Central Auth unreachable")),
+    ):
+        with pytest.raises(CentralAuthProvisioningError):
+            await repo.permanent_delete_member(team_id=1, member_id=5)
+
+    mock_session.rollback.assert_awaited_once()
+    mock_session.commit.assert_not_awaited()

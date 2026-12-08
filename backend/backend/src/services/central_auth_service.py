@@ -24,6 +24,11 @@ class CentralAuthNonStaffAccountError(CentralAuthProvisioningError):
         self.existing_role = existing_role
 
 
+class CentralAuthCrossProductError(CentralAuthProvisioningError):
+    """Raised when the email already belongs to a staff identity under another product in Central Auth."""
+    pass
+
+
 class CentralAuthReconciliationError(Exception):
     """Raised when an existing local user's Central Auth binding conflicts with the provisioned ID."""
     pass
@@ -154,6 +159,12 @@ async def provision_or_invite_staff(
                 "Please use a different email address.",
                 existing_role=existing_role,
             ) from None
+        lowered_err = err_msg.lower()
+        if "does not belong to the calling product" in lowered_err or "cross-account provisioning" in lowered_err:
+            raise CentralAuthCrossProductError(
+                f"The email '{email.strip().lower()}' is already registered under another product, "
+                "so it cannot be added here. Please contact your administrator or use a different email address."
+            ) from None
         raise CentralAuthProvisioningError(f"Central Auth rejected provisioning: {err_msg}")
 
     data = body.get("data") or {}
@@ -252,6 +263,77 @@ async def revoke_provisioning(
 
     logger.info(f"[central-auth] Compensating revocation succeeded for {email}")
     return True
+
+
+async def deprovision_staff(
+    email: str,
+    central_user_id: str | None = None,
+) -> dict:
+    """
+    Calls Central Auth to permanently deprovision a staff member for this product.
+    Central Auth removes this product's entitlement and hard-deletes the central identity
+    if the user has no other product entitlements or linked learner/admin records.
+    Idempotent: if the user does not exist in Central Auth, treats it as already deprovisioned.
+    """
+    base_url = (settings.AUTH_SERVICE_BASE_URL or "").strip()
+    api_key = (settings.CENTRAL_PROFILE_API_KEY or "").strip()
+
+    if not base_url or not api_key:
+        logger.error(
+            "[central-auth] Central Auth bridge is unconfigured (AUTH_SERVICE_BASE_URL or CENTRAL_PROFILE_API_KEY missing). "
+            "Cannot deprovision staff account."
+        )
+        raise CentralAuthProvisioningError(
+            "Central Auth service is not configured. Cannot complete permanent member removal."
+        )
+
+    email_clean = email.strip().lower()
+    url = f"{base_url.rstrip('/')}/barabari-auth/api/auth/internal/v1/users/deprovision-staff"
+    headers = {
+        "X-Internal-Api-Key": api_key,
+        "X-Product-Unique-Id": settings.SAMPARK_PRODUCT_UNIQUE_ID,
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, str] = {
+        "email": email_clean,
+        "productUniqueId": settings.SAMPARK_PRODUCT_UNIQUE_ID,
+    }
+    if central_user_id and str(central_user_id).strip():
+        payload["centralUserId"] = str(central_user_id).strip()
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        logger.error(f"[central-auth] HTTP transport error during deprovisioning for {email_clean}: {exc}")
+        raise CentralAuthProvisioningError(
+            "Central Auth service is unreachable. Could not complete permanent member removal."
+        ) from exc
+    except Exception as exc:
+        logger.error(f"[central-auth] Unexpected error during deprovisioning for {email_clean}: {exc}")
+        raise CentralAuthProvisioningError(
+            "Unexpected error communicating with Central Auth during permanent member removal."
+        ) from exc
+
+    body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if resp.status_code == 404:
+        logger.info(f"[central-auth] User {email_clean} already absent in Central Auth during deprovisioning.")
+        return {"action": "not_found"}
+
+    if resp.status_code not in (200, 204) or not body.get("isSuccess", True):
+        err_msg = body.get("errorMessage") or f"HTTP {resp.status_code}"
+        logger.error(f"[central-auth] Deprovisioning failed for {email_clean}: {err_msg}")
+        raise CentralAuthProvisioningError(f"Central Auth rejected deprovisioning: {err_msg}")
+
+    if central_user_id and str(central_user_id).strip():
+        try:
+            from src.securities.authorizations.access_revocation import set_access_revoked
+            await set_access_revoked(str(central_user_id).strip())
+        except Exception as revoke_err:
+            logger.warning(f"[central-auth] Best-effort session revocation failed for {email_clean}: {revoke_err}")
+
+    logger.info(f"[central-auth] Deprovisioned staff user {email_clean} from Central Auth.")
+    return body.get("data") or {"action": "deprovisioned"}
 
 
 async def compensate_central_role(
