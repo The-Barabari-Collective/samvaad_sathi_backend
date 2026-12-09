@@ -7,7 +7,11 @@ from src.services.feature_access import permits
 
 
 def owner(user, operation="read") -> bool:
-    """Restricted capability: an explicit grant, not merely being an administrator."""
+    """Admin, Super Admin, or users explicitly granted the accommodations capability."""
+    from src.api.dependencies.admin import is_admin_user
+
+    if is_admin_user(user):
+        return True
     return isinstance(user.feature_permissions, dict) and permits(
         user.feature_permissions, "accommodations", operation
     )
