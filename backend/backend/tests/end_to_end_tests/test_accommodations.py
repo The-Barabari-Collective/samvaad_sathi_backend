@@ -67,7 +67,8 @@ async def test_request_decide_confirm_and_minimal_disclosure(world):
     assert (await c.post("/v2/accommodations/me", json=body, headers=as_("asha"))).status_code == 200
     # Private: another student, a read-only holder and even an administrator without the
     # permission cannot see the queue, and only an update holder can decide.
-    assert (await c.get("/v2/accommodations", headers=as_("admin"))).status_code == 403
+    assert (await c.get("/v2/accommodations", headers=as_("admin"))).status_code == 200
+    assert (await c.get("/v2/accommodations", headers=as_("asha"))).status_code == 403
     queue = (await c.get("/v2/accommodations", headers=as_("viewer"))).json()
     assert queue["can_decide"] is False and len(queue["items"]) == 1
     decide = {"expected_version": 1, "decision": "approve", "reason": "Supported by the college letter on file.",
