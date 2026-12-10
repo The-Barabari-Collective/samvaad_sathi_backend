@@ -42,6 +42,7 @@ def infer_role_track(role_name: str) -> RoleTrack:
 
 def _safe_link_records(verified_links: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    seen_canonical_keys: set[str] = set()
     links = verified_links.get("links", {}) if isinstance(verified_links, dict) else {}
     if not isinstance(links, dict):
         return records
@@ -55,11 +56,41 @@ def _safe_link_records(verified_links: dict[str, Any]) -> list[dict[str, Any]]:
         parsed = urlparse(normalized_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             continue
+        
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if hostname.startswith("www."):
+            hostname = hostname[4:]
+        canonical_key = f"{hostname}{parsed.path.rstrip('/')}"
+        if canonical_key in seen_canonical_keys:
+            continue
+        seen_canonical_keys.add(canonical_key)
         anchor = str(details.get("anchorText") or "").strip()
         platform = str(details.get("platform") or "").strip()
         if platform in {"system_link", "email"}:
             continue
-        human_platform = platform.replace("_", " ").strip().title()
+        platform_labels = {
+            "leetcode": "LeetCode",
+            "hackerrank": "HackerRank",
+            "codechef": "CodeChef",
+            "codeforces": "Codeforces",
+            "geeksforgeeks": "GeeksforGeeks",
+            "github": "GitHub",
+            "gitlab": "GitLab",
+            "bitbucket": "Bitbucket",
+            "linkedin": "LinkedIn",
+            "kaggle": "Kaggle",
+            "tableau": "Tableau",
+            "power_bi": "Power BI",
+            "lovable": "Lovable",
+            "notion": "Notion",
+            "medium": "Medium",
+            "figma": "Figma",
+            "behance": "Behance",
+            "dribbble": "Dribbble",
+        }
+        human_platform = platform_labels.get(
+            platform, platform.replace("_", " ").strip().title()
+        )
         if platform in {"custom_domain", "custom_deployment"}:
             human_platform = parsed.netloc
         records.append(
@@ -88,6 +119,25 @@ def _matches_requirement(link: dict[str, Any], requirement: str) -> bool:
             "behance",
             "dribbble",
             "figma",
+            "lovable",
+            "carrd",
+            "bento",
+            "readcv",
+            "polywork",
+        }
+    if requirement in {
+        "coding_profile",
+        "leetcode",
+        "hackerrank",
+        "competitive_programming",
+        "coding",
+    }:
+        return category == "coding_profile" or platform in {
+            "leetcode",
+            "hackerrank",
+            "codechef",
+            "codeforces",
+            "geeksforgeeks",
         }
     if requirement == "linkedin":
         return platform == "linkedin" or "linkedin.com/" in url
@@ -96,6 +146,7 @@ def _matches_requirement(link: dict[str, Any], requirement: str) -> bool:
             "repository",
             "deployment",
             "portfolio",
+            "coding_profile",
             "design",
             "blog",
             "project",

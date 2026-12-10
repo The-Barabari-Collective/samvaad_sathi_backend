@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Bulk ATS: screen many resumes against one role profile at once.
 
 Backend-level RBAC (see get_current_bulk_ats_user) keeps this unavailable to
@@ -17,6 +19,7 @@ from urllib.parse import quote, urlparse
 
 import fastapi
 import pydantic
+import sqlalchemy as sa
 from fastapi import UploadFile, File, Form, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession as SQLAlchemyAsyncSession
 
@@ -24,19 +27,28 @@ from src.api.dependencies.admin import (
     get_current_admin_user,
     get_current_bulk_ats_user,
     is_admin_user,
+    is_super_admin_user,
     is_bulk_ats_user,
+    get_user_active_memberships,
+    calculate_user_permissions,
+    normalize_role,
 )
 from src.api.dependencies.rate_limit import hybrid_rate_limiter
 from src.api.dependencies.session import get_async_session
 from src.config.manager import settings
-from src.models.db.bulk_ats import BulkATSCandidate
+from src.models.db.bulk_ats import (
+    BulkATSBatch,
+    BulkATSCandidate,
+    BulkATSHandoffStatus,
+)
+from src.models.db.notification import Notification
 from src.models.db.user import User
 from src.repository.crud.bulk_ats import (
     BulkATSCRUDRepository,
     _feedback_request_is_active,
 )
 from src.repository.crud.user import UserCRUDRepository
-from src.services.ai_resume.parser_service import ALLOWED_FILE_TYPES
+from src.services.ai_resume.parser_service import inspect_resume_upload
 from src.services.ai_resume.bulk.jd_quality import analyze_job_description
 from src.services.ai_resume.bulk.malware_scan import scan_document
 from src.services.ai_resume.bulk.google_drive_oauth import (
@@ -51,7 +63,10 @@ from src.services.ai_resume.bulk.google_drive_oauth import (
 from src.services.s3_service import (
     upload_bulk_ats_resume_to_s3,
     delete_bulk_ats_resumes_from_s3,
+    generate_bulk_ats_resume_presigned_url,
 )
+from src.services.email.bulk_ats_emails import build_student_feedback_email
+from src.services.email.sender import send_email
 from src.worker.queue import enqueue_job
 from src.utilities.exceptions.database import EntityDoesNotExist
 
@@ -87,6 +102,11 @@ class UpdateRubricBody(pydantic.BaseModel):
     required_skills: list[str] = pydantic.Field(default_factory=list, max_length=100)
     preferred_skills: list[str] = pydantic.Field(default_factory=list, max_length=100)
     experience_mode: Literal["fresher", "experienced"] = "experienced"
+
+
+class SendStudentFeedbackEmailBody(pydantic.BaseModel):
+    candidate_ids: list[int] | None = pydantic.Field(default=None, max_length=100)
+    custom_notes: str | None = pydantic.Field(default=None, max_length=2000)
 
 
 def _drive_oauth_redirect(*, status: str, detail: str | None = None):
@@ -253,8 +273,22 @@ def _candidate_summary(c: BulkATSCandidate) -> dict:
         "scoreUpperBound": c.score_upper_bound,
         "reviewerDecision": c.reviewer_decision,
         "interviewOutcome": c.interview_outcome,
+        "reviewerNotesPreview": (c.reviewer_notes or "").strip()[:240],
+        "hasReviewerNotes": bool((c.reviewer_notes or "").strip()),
         "assignedReviewerId": c.assigned_reviewer_id,
         "feedbackStatus": _feedback_states(c.deterministic_report),
+        "handoffStatus": getattr(c, "handoff_status", "screened") or "screened",
+        "programReadinessScore": getattr(c, "program_readiness_score", None),
+        "programFeedbackNotes": getattr(c, "program_feedback_notes", None),
+        "programReviewedBy": getattr(c, "program_reviewed_by", None),
+        "programReviewedAt": (
+            c.program_reviewed_at.isoformat()
+            if getattr(c, "program_reviewed_at", None)
+            else None
+        ),
+        "placementNotes": getattr(c, "placement_notes", None),
+        "placementAssignedCompanies": getattr(c, "placement_assigned_companies", None) or [],
+        "hasResumeFile": bool(getattr(c, "s3_key", None)),
     }
 
 
@@ -272,6 +306,7 @@ def _candidate_detail(c: BulkATSCandidate) -> dict:
     # client show the actual project claims beside the saved scoring factors,
     # including for candidates screened before this response field existed.
     parsed_projects = []
+    parsed_education = []
     if isinstance(parsed_resume, dict):
         raw_projects = parsed_resume.get("projects")
         for project in (raw_projects if isinstance(raw_projects, list) else [])[:20]:
@@ -287,6 +322,27 @@ def _candidate_detail(c: BulkATSCandidate) -> dict:
                     else [],
                 }
             )
+        raw_education = parsed_resume.get("education")
+        for edu in (raw_education if isinstance(raw_education, list) else [])[:20]:
+            if not isinstance(edu, dict):
+                continue
+            grade_val = (
+                edu.get("grade")
+                or edu.get("cgpa")
+                or edu.get("gpa")
+                or edu.get("cpi")
+                or edu.get("percentage")
+                or edu.get("marks")
+            )
+            parsed_education.append(
+                {
+                    "institution": str(edu.get("institution") or "")[:200],
+                    "degree": str(edu.get("degree") or "")[:200],
+                    "field": str(edu.get("field") or "")[:150],
+                    "duration": str(edu.get("duration") or "")[:100],
+                    "grade": str(grade_val or "")[:50],
+                }
+            )
     return {
         **_candidate_summary(c),
         "originalFilename": c.original_filename,
@@ -295,6 +351,7 @@ def _candidate_detail(c: BulkATSCandidate) -> dict:
         "errorMessage": c.error_message,
         "extractedSkills": extracted_skills,
         "parsedProjects": parsed_projects,
+        "parsedEducation": parsed_education,
         "deterministicReport": c.deterministic_report,
         "jevReport": c.jev_report,
         "linkReport": c.link_report,
@@ -307,6 +364,47 @@ def _candidate_detail(c: BulkATSCandidate) -> dict:
     }
 
 
+async def _can_user_access_batch(
+    repo: BulkATSCRUDRepository,
+    current_user: User,
+    batch: BulkATSBatch,
+) -> bool:
+    if is_admin_user(current_user):
+        return True
+    if batch.created_by == getattr(current_user, "id", None):
+        return True
+
+    role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))
+    if role in {
+        "placement staff",
+        "placement_staff",
+        "placement lead",
+        "placement_lead",
+        "placement coordinator",
+        "placement_coordinator",
+    }:
+        return True
+
+    session = getattr(repo, "session", None)
+    if session is not None and hasattr(current_user, "id"):
+        try:
+            memberships = await get_user_active_memberships(current_user.id, session)
+            if memberships:
+                perms = calculate_user_permissions(current_user, memberships)
+                if perms.get("can_manage_placement_handoff") or perms.get("can_review_program_handoff"):
+                    return True
+                # Otherwise a run stays inside the team that made it, plus anyone assigned to
+                # review one of its candidates. Using Bulk ATS never opens every team's resumes.
+                if batch.created_by in await repo.teammate_ids(current_user.id):
+                    return True
+                if await repo.is_assigned_reviewer(batch.id, current_user.id):
+                    return True
+        except Exception as exc:
+            logger.warning("Error checking batch permissions: %s", exc)
+
+    return False
+
+
 async def _get_authorized_batch(
     repo: BulkATSCRUDRepository,
     *,
@@ -314,9 +412,10 @@ async def _get_authorized_batch(
     current_user: User,
 ):
     batch = await repo.get_batch(batch_id)
-    if batch is None or (
-        not is_admin_user(current_user) and batch.created_by != current_user.id
-    ):
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    allowed = await _can_user_access_batch(repo, current_user, batch)
+    if not allowed:
         # Do not reveal that another recruiter's batch exists.
         raise HTTPException(status_code=404, detail="Batch not found")
     return batch
@@ -329,10 +428,10 @@ async def _get_authorized_candidate(
     current_user: User,
 ) -> BulkATSCandidate:
     candidate = await repo.get_candidate(candidate_id)
-    if candidate is None or (
-        not is_admin_user(current_user)
-        and (candidate.batch is None or candidate.batch.created_by != current_user.id)
-    ):
+    if candidate is None or candidate.batch is None:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    allowed = await _can_user_access_batch(repo, current_user, candidate.batch)
+    if not allowed:
         raise HTTPException(status_code=404, detail="Candidate not found")
     return candidate
 
@@ -447,6 +546,7 @@ async def create_batch(
     experience_mode: str = Form("experienced"),
     retention_days: int = Form(settings.BULK_ATS_DEFAULT_RETENTION_DAYS),
     job_profile_id: Optional[int] = Form(None),
+    require_project_links: Optional[bool] = Form(None),
     current_user: User = Depends(get_current_bulk_ats_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
@@ -530,6 +630,8 @@ async def create_batch(
             "requiredSkills": parsed_required_skills,
             "preferredSkills": parsed_preferred_skills,
             "experienceMode": experience_mode,
+            "requireProjectLinks": require_project_links,
+            "require_project_links": require_project_links,
             "jdAnalysis": jd_analysis,
         },
     )
@@ -565,8 +667,33 @@ async def list_batches(
     assigned_reviewer_id: int | None = None,
 ):
     repo = BulkATSCRUDRepository(session)
+    can_view_all = False
+    if is_admin_user(current_user):
+        can_view_all = True
+    else:
+        role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))
+        if role in {
+            "placement staff",
+            "placement_staff",
+            "placement lead",
+            "placement_lead",
+            "placement coordinator",
+            "placement_coordinator",
+        }:
+            can_view_all = True
+        elif session is not None and hasattr(current_user, "id"):
+            try:
+                memberships = await get_user_active_memberships(current_user.id, session)
+                if memberships:
+                    perms = calculate_user_permissions(current_user, memberships)
+                    if perms.get("can_manage_placement_handoff") or perms.get("can_review_program_handoff"):
+                        can_view_all = True
+            except Exception:
+                pass
+
     batches = await repo.list_batches(
-        created_by=None if is_admin_user(current_user) else current_user.id,
+        created_by=None,
+        visible_to=None if can_view_all else current_user.id,
         limit=min(limit, 200),
         offset=offset,
     )
@@ -575,12 +702,15 @@ async def list_batches(
     for batch in batches:
         if batch.status == "processing":
             await repo.refresh_batch_status(batch.id)
+    counts = await repo.decision_counts([b.id for b in batches])
     return [
         {
             "id": b.id,
             "name": b.name,
             "roleName": b.role_name,
             "status": b.status,
+            "counts": counts.get(b.id, {}),
+            "opportunityId": b.opportunity_id,
             "createdAt": b.created_at,
             "createdBy": {
                 "id": b.created_by,
@@ -713,23 +843,31 @@ async def upload_resumes(
     accepted: list[dict] = []
     skipped: list[dict] = []
 
-    for upload in files:
+    for file_index, upload in enumerate(files):
         try:
-            if upload.content_type not in ALLOWED_FILE_TYPES:
-                skipped.append(
-                    {"filename": upload.filename, "reason": "unsupported file type"}
-                )
-                continue
-
             raw_bytes = await upload.read(
                 settings.BULK_ATS_MAX_FILE_SIZE_MB * 1024 * 1024 + 1
             )
-            if not raw_bytes:
-                skipped.append({"filename": upload.filename, "reason": "empty file"})
-                continue
             if len(raw_bytes) > settings.BULK_ATS_MAX_FILE_SIZE_MB * 1024 * 1024:
                 skipped.append(
-                    {"filename": upload.filename, "reason": "file too large"}
+                    {
+                        "fileIndex": file_index,
+                        "filename": upload.filename,
+                        "reason": "file is larger than the 10 MB limit",
+                    }
+                )
+                continue
+            try:
+                _, canonical_content_type = inspect_resume_upload(
+                    raw_bytes, upload.filename
+                )
+            except ValueError as exc:
+                skipped.append(
+                    {
+                        "fileIndex": file_index,
+                        "filename": upload.filename,
+                        "reason": str(exc),
+                    }
                 )
                 continue
 
@@ -737,6 +875,7 @@ async def upload_resumes(
             if malware["status"] in {"infected", "error"}:
                 skipped.append(
                     {
+                        "fileIndex": file_index,
                         "filename": upload.filename,
                         "reason": "document failed malware safety scan",
                     }
@@ -750,6 +889,7 @@ async def upload_resumes(
             if duplicate is not None:
                 skipped.append(
                     {
+                        "fileIndex": file_index,
                         "filename": upload.filename,
                         "reason": "duplicate of an existing candidate in this batch",
                     }
@@ -760,11 +900,15 @@ async def upload_resumes(
                 raw_bytes,
                 batch_id,
                 upload.filename or "resume.pdf",
-                upload.content_type,
+                canonical_content_type,
             )
             if s3_key is None:
                 skipped.append(
-                    {"filename": upload.filename, "reason": "storage upload failed"}
+                    {
+                        "fileIndex": file_index,
+                        "filename": upload.filename,
+                        "reason": "storage upload failed; try again shortly",
+                    }
                 )
                 continue
 
@@ -781,11 +925,26 @@ async def upload_resumes(
                 "process_bulk_ats_candidate_task", candidate_id=candidate.id
             )
             if not queued:
-                await _mark_queue_failure(
-                    repo, candidate_id=candidate.id, batch_id=batch_id
-                )
+                try:
+                    import asyncio
+                    from src.worker.tasks import process_bulk_ats_candidate_task
+
+                    asyncio.create_task(
+                        process_bulk_ats_candidate_task({}, candidate_id=candidate.id)
+                    )
+                    queued = True
+                except Exception as exc:
+                    logger.warning(
+                        "Could not launch background task fallback for candidate %s: %s",
+                        candidate.id,
+                        exc,
+                    )
+                    await _mark_queue_failure(
+                        repo, candidate_id=candidate.id, batch_id=batch_id
+                    )
             accepted.append(
                 {
+                    "fileIndex": file_index,
                     "candidateId": candidate.id,
                     "filename": upload.filename,
                     "queued": bool(queued),
@@ -793,7 +952,13 @@ async def upload_resumes(
             )
         except Exception as exc:
             logger.exception("Bulk ATS upload failed for file %s", upload.filename)
-            skipped.append({"filename": upload.filename, "reason": str(exc)})
+            skipped.append(
+                {
+                    "fileIndex": file_index,
+                    "filename": upload.filename,
+                    "reason": "upload could not be completed; try again shortly",
+                }
+            )
 
     await repo.refresh_batch_status(batch_id)
     await repo.record_audit(
@@ -910,9 +1075,23 @@ async def import_links(
             "process_bulk_ats_candidate_task", candidate_id=candidate.id
         )
         if not queued:
-            await _mark_queue_failure(
-                repo, candidate_id=candidate.id, batch_id=batch_id
-            )
+            try:
+                import asyncio
+                from src.worker.tasks import process_bulk_ats_candidate_task
+
+                asyncio.create_task(
+                    process_bulk_ats_candidate_task({}, candidate_id=candidate.id)
+                )
+                queued = True
+            except Exception as exc:
+                logger.warning(
+                    "Could not launch background task fallback for candidate %s: %s",
+                    candidate.id,
+                    exc,
+                )
+                await _mark_queue_failure(
+                    repo, candidate_id=candidate.id, batch_id=batch_id
+                )
         accepted.append({"candidateId": candidate.id, "queued": bool(queued)})
 
     await repo.refresh_batch_status(batch_id)
@@ -979,6 +1158,7 @@ async def list_candidates(
     current_user: User = Depends(get_current_bulk_ats_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
     status: Optional[str] = None,
+    handoff_status: Optional[str] = None,
     sort: Literal["score", "confidence", "review_priority", "created"] = "score",
     limit: int = 50,
     offset: int = 0,
@@ -989,19 +1169,28 @@ async def list_candidates(
         repo, batch_id=batch_id, current_user=current_user
     )
 
-    candidates = await repo.list_candidates(
-        batch_id=batch_id,
-        status=status,
-        sort=sort,
-        limit=min(limit, 200),
-        offset=offset,
-        assigned_reviewer_id=assigned_reviewer_id,
-    )
-    total = await repo.count_candidates(
-        batch_id=batch_id,
-        status=status,
-        assigned_reviewer_id=assigned_reviewer_id,
-    )
+    list_kwargs = {
+        "batch_id": batch_id,
+        "status": status,
+        "sort": sort,
+        "limit": min(limit, 200),
+        "offset": offset,
+        "assigned_reviewer_id": assigned_reviewer_id,
+    }
+    if handoff_status is not None:
+        list_kwargs["handoff_status"] = handoff_status
+
+    candidates = await repo.list_candidates(**list_kwargs)
+
+    count_kwargs = {
+        "batch_id": batch_id,
+        "status": status,
+        "assigned_reviewer_id": assigned_reviewer_id,
+    }
+    if handoff_status is not None:
+        count_kwargs["handoff_status"] = handoff_status
+
+    total = await repo.count_candidates(**count_kwargs)
     return {"total": total, "candidates": [_candidate_summary(c) for c in candidates]}
 
 
@@ -1052,6 +1241,85 @@ async def get_candidate(
         "missingEvidence": candidate.warnings or [],
     }
     return detail
+
+
+@router.get("/batches/{batch_id}/candidates/{candidate_id}/resume-url")
+async def get_batch_candidate_resume_url(
+    batch_id: int,
+    candidate_id: int,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    """Generate a short-lived presigned URL to view a candidate's uploaded resume in browser."""
+    repo = BulkATSCRUDRepository(session)
+    await _get_authorized_batch(repo, batch_id=batch_id, current_user=current_user)
+    candidate = await repo.get_candidate(candidate_id)
+    if candidate is None or candidate.batch_id != batch_id:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    if candidate.s3_key:
+        presigned_url = generate_bulk_ats_resume_presigned_url(candidate.s3_key, expires_in=1800)
+        if presigned_url:
+            return {
+                "url": presigned_url,
+                "type": "s3_presigned",
+                "expiresIn": 1800,
+                "filename": candidate.original_filename,
+            }
+        logger.warning(
+            "Failed to generate presigned URL for candidate=%s s3_key=%s",
+            candidate_id,
+            candidate.s3_key,
+        )
+
+    if candidate.resume_url:
+        return {
+            "url": candidate.resume_url,
+            "type": "external",
+            "expiresIn": None,
+            "filename": candidate.original_filename,
+        }
+
+    raise HTTPException(
+        status_code=404,
+        detail="No resume document found for this candidate",
+    )
+
+
+@router.get("/candidates/{candidate_id}/resume-url")
+async def get_candidate_resume_url(
+    candidate_id: int,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    """Direct alias to view candidate resume by candidate ID."""
+    repo = BulkATSCRUDRepository(session)
+    candidate = await _get_authorized_candidate(
+        repo, candidate_id=candidate_id, current_user=current_user
+    )
+
+    if candidate.s3_key:
+        presigned_url = generate_bulk_ats_resume_presigned_url(candidate.s3_key, expires_in=1800)
+        if presigned_url:
+            return {
+                "url": presigned_url,
+                "type": "s3_presigned",
+                "expiresIn": 1800,
+                "filename": candidate.original_filename,
+            }
+
+    if candidate.resume_url:
+        return {
+            "url": candidate.resume_url,
+            "type": "external",
+            "expiresIn": None,
+            "filename": candidate.original_filename,
+        }
+
+    raise HTTPException(
+        status_code=404,
+        detail="No resume document found for this candidate",
+    )
 
 
 @router.post("/candidates/{candidate_id}/merge")
@@ -1348,19 +1616,23 @@ async def review_candidate(
     existing = await _get_authorized_candidate(
         repo, candidate_id=candidate_id, current_user=current_user
     )
-    decision = (
-        reviewer_decision.strip() or None if reviewer_decision is not None else None
-    )
+
+    if reviewer_decision is not None:
+        raw_decision = reviewer_decision.strip().lower()
+        if raw_decision in {"", "none", "null", "not_decided", "pending"}:
+            decision = None
+        elif raw_decision in {"shortlist", "hold", "not_shortlisted"}:
+            decision = raw_decision
+        else:
+            raise HTTPException(status_code=400, detail="Invalid reviewer_decision")
+        update_reviewer_decision = True
+    else:
+        decision = None
+        update_reviewer_decision = False
+
     outcome = (
         interview_outcome.strip() or None if interview_outcome is not None else None
     )
-    if reviewer_decision is not None and decision not in {
-        None,
-        "shortlist",
-        "hold",
-        "not_shortlisted",
-    }:
-        raise HTTPException(status_code=400, detail="Invalid reviewer_decision")
     if interview_outcome is not None and outcome not in {
         None,
         "not_interviewed",
@@ -1386,7 +1658,7 @@ async def review_candidate(
     candidate = await repo.update_review(
         candidate_id,
         reviewer_notes=(reviewer_notes[:10000] if reviewer_notes is not None else None),
-        reviewer_decision=(decision if reviewer_decision is not None else None),
+        reviewer_decision=decision,
         decision_reason=(
             decision_reason.strip()[:5000] or None
             if decision_reason is not None
@@ -1396,7 +1668,7 @@ async def review_candidate(
         reviewed_by=current_user.id,
         assigned_reviewer_id=assigned_reviewer_id,
         update_reviewer_notes=reviewer_notes is not None,
-        update_reviewer_decision=reviewer_decision is not None,
+        update_reviewer_decision=update_reviewer_decision,
         update_decision_reason=decision_reason is not None,
         update_interview_outcome=interview_outcome is not None,
     )
@@ -1420,6 +1692,203 @@ async def review_candidate(
         },
     )
     return _candidate_detail(candidate)
+
+
+async def _get_placement_recipient_user_ids(session: SQLAlchemyAsyncSession) -> list[int]:
+    """Find all active staff, admins, and super admins who should receive placement handoff bell notifications:
+    - Super Admins (is_super_admin=True, in SUPER_ADMIN_EMAILS, or role 'super_admin' / 'super admin')
+    - Admins (is_admin=True, in ADMIN_EMAILS, or role 'admin')
+    - Placement / recruiter staff ('placement_staff', 'recruiter', 'placement_coordinator', 'placement_lead')
+    - Active members of teams with 'placement' or 'partner' in their name
+    """
+    recipient_ids: set[int] = set()
+
+    try:
+        from src.api.dependencies.admin import _allow_listed_emails, _super_admin_allow_listed_emails
+        allow_listed = _allow_listed_emails() | _super_admin_allow_listed_emails()
+
+        conditions = [
+            sa.func.lower(User.role).in_([
+                "super_admin",
+                "super admin",
+                "superadmin",
+                "admin",
+                "placement_staff",
+                "placement staff",
+                "recruiter",
+                "placement_coordinator",
+                "placement coordinator",
+                "placement_lead",
+                "placement lead",
+            ]),
+            User.is_admin.is_(True),
+            User.is_super_admin.is_(True),
+        ]
+        if allow_listed:
+            conditions.append(sa.func.lower(User.email).in_(list(allow_listed)))
+
+        role_stmt = sa.select(User.id).where(sa.or_(*conditions))
+        role_results = (await session.execute(role_stmt)).scalars().all()
+        for uid in role_results:
+            if uid:
+                recipient_ids.add(uid)
+    except Exception as exc:
+        logger.warning("Could not query users by placement/admin roles: %s", exc)
+
+    try:
+        from src.models.db.team import Team
+        from src.models.db.team_member import TeamMember
+
+        team_stmt = (
+            sa.select(TeamMember.user_id)
+            .join(Team, TeamMember.team_id == Team.id)
+            .where(
+                TeamMember.status == "active",
+                Team.status == "active",
+                sa.or_(
+                    Team.name.ilike("%placement%"),
+                    Team.name.ilike("%partner%"),
+                ),
+            )
+        )
+        team_results = (await session.execute(team_stmt)).scalars().all()
+        for uid in team_results:
+            if uid:
+                recipient_ids.add(uid)
+    except Exception as exc:
+        logger.warning("Could not query team members for placement notifications: %s", exc)
+
+    return sorted(list(recipient_ids))
+
+
+@router.post("/batches/{batch_id}/send-student-feedback")
+async def send_student_feedback_emails_endpoint(
+    batch_id: int,
+    payload: SendStudentFeedbackEmailBody,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    """Dispatch personalized improvement emails with skill gaps and link alerts to students."""
+    repo = BulkATSCRUDRepository(session)
+    batch = await _get_authorized_batch(
+        repo, batch_id=batch_id, current_user=current_user
+    )
+    all_candidates = await repo.list_candidates(
+        batch_id=batch_id, limit=500, sort="created"
+    )
+
+    if payload.candidate_ids:
+        target_ids = set(payload.candidate_ids)
+        targets = [c for c in all_candidates if c.id in target_ids]
+    else:
+        # Default: target unplaced/developing candidates who completed screening
+        targets = [
+            c for c in all_candidates
+            if c.handoff_status in {"screened", "in_program_review"}
+            and c.status in {"completed", "needs_review"}
+        ]
+
+    delivery_results = []
+    sent_count = 0
+    skipped_count = 0
+    failed_count = 0
+
+    for c in targets:
+        recipient = (c.email_or_candidate_id or "").strip()
+        if not recipient or "@" not in recipient:
+            delivery_results.append({
+                "candidateId": c.id,
+                "candidateName": c.candidate_name,
+                "status": "skipped",
+                "reason": "No valid email address found",
+            })
+            skipped_count += 1
+            continue
+
+        report = c.deterministic_report or {}
+        metrics = report.get("deterministicMetrics") or {}
+        skills_mod = metrics.get("skillsModule") or {}
+        missing_skills = (
+            skills_mod.get("missingSkills")
+            or report.get("missing_skills")
+            or []
+        )
+
+        link_rep = c.link_report or {}
+        links = link_rep.get("links") or []
+        broken_links = [
+            {
+                "url": l.get("url") or "Project Link",
+                "reason": l.get("reason") or f"HTTP {l.get('statusCode', 404)}",
+            }
+            for l in links
+            if (l.get("statusCode") and l.get("statusCode") >= 400) or l.get("valid") is False
+        ]
+
+        # Extract DeepSeek feedback or build defaults
+        student_fb = (report.get("shareableFeedback") or {}).get("student") or {}
+        recommendations = (
+            student_fb.get("improvements", []) + student_fb.get("nextSteps", [])
+        )
+        strengths = student_fb.get("strengths", [])
+
+        if not recommendations and missing_skills:
+            recommendations = [
+                f"Develop practical projects demonstrating proficiency in {', '.join(missing_skills[:3])}.",
+                "Ensure all public repositories and portfolio sites are live and properly configured.",
+                "Review core foundational questions and practice technical explanation drills.",
+            ]
+
+        subject, html, text = build_student_feedback_email(
+            candidate_name=c.candidate_name or "Candidate",
+            role_name=batch.role_name,
+            missing_skills=missing_skills,
+            broken_links=broken_links,
+            recommendations=recommendations,
+            strengths=strengths,
+            mentor_notes=c.program_feedback_notes,
+        )
+
+        success = send_email(to=recipient, subject=subject, html=html, text=text)
+        if success:
+            sent_count += 1
+            delivery_results.append({
+                "candidateId": c.id,
+                "candidateName": c.candidate_name,
+                "email": recipient,
+                "status": "sent",
+            })
+        else:
+            failed_count += 1
+            delivery_results.append({
+                "candidateId": c.id,
+                "candidateName": c.candidate_name,
+                "email": recipient,
+                "status": "failed",
+                "reason": "Email transport skipped or failed",
+            })
+
+    await repo.record_audit(
+        action="bulk_student_feedback_emails_dispatched",
+        actor_id=current_user.id,
+        batch_id=batch_id,
+        candidate_id=None,
+        metadata={
+            "totalTargets": len(targets),
+            "sentCount": sent_count,
+            "skippedCount": skipped_count,
+            "failedCount": failed_count,
+        },
+    )
+
+    return {
+        "batchId": batch_id,
+        "total": len(targets),
+        "sent": sent_count,
+        "skipped": skipped_count,
+        "failed": failed_count,
+        "results": delivery_results,
+    }
 
 
 @router.get("/batches/{batch_id}/audit-events")
@@ -1681,14 +2150,21 @@ async def disconnect_google_drive(
 async def get_bulk_ats_self(current_user: User = Depends(get_current_bulk_ats_user)):
     """Lets the frontend decide what to show (e.g. the staff-access admin tab)
     without duplicating the RBAC logic in get_current_bulk_ats_user client-side.
-    Reaching this route at all already proves bulk-ats access; isAdmin further
-    distinguishes who may grant/revoke it for others."""
+    Reaching this route at all already proves bulk-ats access; isAdmin and isSuperAdmin further
+    distinguish who may grant/revoke access and take super-admin actions."""
     import shutil
+
+    is_admin = is_admin_user(current_user)
+    is_super_admin = is_super_admin_user(current_user)
 
     return {
         "email": current_user.email,
         "name": current_user.name,
-        "isAdmin": is_admin_user(current_user),
+        "role": current_user.role or ("super_admin" if is_super_admin else ("admin" if is_admin else "user")),
+        "isAdmin": is_admin,
+        "isSuperAdmin": is_super_admin,
+        "canManagePlacementHandoff": True,
+        "canReviewProgram": True,
         "supportsRecruiterTools": True,
         "jevConfigured": bool(settings.JEV_API_KEY),
         "deepseekConfigured": bool(settings.DEEPSEEK_API_KEY),
