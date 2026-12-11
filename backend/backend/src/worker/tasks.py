@@ -13,13 +13,17 @@ from dataclasses import dataclass
 from arq.worker import Retry
 from sqlalchemy import select
 
-from src.services.barabari_integration import submit_resume_score_to_barabari
+from src.services.barabari_integration import (
+    PermanentCallbackError,
+    submit_batch_choice_to_sampark,
+    submit_resume_score_to_barabari,
+)
 
 logger = logging.getLogger(__name__)
 
 _RESUME_FETCH_MAX_BYTES = 10 * 1024 * 1024
 _TRANSCRIPTION_MAX_TRIES = 3
-_TRANSCRIPTION_STALL_AFTER = datetime.timedelta(minutes=5)
+_TRANSCRIPTION_STALL_AFTER = datetime.timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,64 @@ def _safe_download_filename(
     return candidate
 
 
+class _PublicOnlyNetworkBackend:
+    """Checks the address actually connected to, not only the one checked earlier.
+
+    `_is_public_http_url` resolves the host before the request, and the HTTP client
+    resolves it again to connect. A hostile DNS server can answer "public" the first
+    time and "10.0.0.5" the second (DNS rebinding). This backend resolves once at
+    connect time, refuses any non-global address, and connects to that address. TLS
+    still verifies the certificate against the original host name.
+    """
+
+    def __init__(self) -> None:
+        import httpcore
+
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        import ipaddress
+        import socket
+
+        import anyio
+        import httpcore
+
+        try:
+            infos = await anyio.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise httpcore.ConnectError(f"Could not resolve {host}") from exc
+        addresses = [info[4][0] for info in infos]
+        if not addresses or not all(ipaddress.ip_address(a).is_global for a in addresses):
+            raise httpcore.ConnectError(f"{host} does not resolve to a public address")
+        return await self._inner.connect_tcp(
+            addresses[0],
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        import httpcore
+
+        raise httpcore.ConnectError("Unix sockets are not allowed for resume downloads")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _public_only_transport():
+    import httpcore
+    import httpx
+
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool = httpcore.AsyncConnectionPool(
+        ssl_context=httpx.create_ssl_context(),
+        network_backend=_PublicOnlyNetworkBackend(),
+    )
+    return transport
+
+
 async def _fetch_resume_from_url(
     url: str, *, google_access_token: str | None = None
 ) -> ResumeFetchResult:
@@ -150,7 +212,9 @@ async def _fetch_resume_from_url(
         else _google_drive_download_url(url)
     )
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(
+            timeout=20.0, follow_redirects=False, transport=_public_only_transport()
+        ) as client:
             for _redirect_count in range(6):
                 if not _is_public_http_url(current_url):
                     return ResumeFetchResult(
@@ -212,6 +276,11 @@ async def _fetch_resume_from_url(
             return ResumeFetchResult(
                 None, error="Resume link exceeded the redirect limit"
             )
+    except asyncio.CancelledError:
+        # A cancelled download (job timeout, worker shutdown) must stay a cancellation.
+        # This handler used to belong to question generation and referenced names that
+        # do not exist here, so cancelling turned into a NameError.
+        raise
     except Exception as exc:
         logger.warning("Bulk ATS: failed to fetch resume_url: %s", exc)
         return ResumeFetchResult(None, error="Resume link could not be downloaded")
@@ -289,6 +358,53 @@ async def generate_questions_task(
     except Exception:
         await session.rollback()
         raise
+    finally:
+        await session.close()
+
+
+REPORT_WAIT_SECONDS = 60
+REPORT_MAX_TRIES = 8
+
+
+async def generate_summary_report_task(ctx: dict, *, interview_id: int) -> dict:
+    """Build a report staff asked to retry. Waits while any saved answer is still being read."""
+    from src.models.db.user import User
+    from src.repository.crud.interview_question import InterviewQuestionCRUDRepository
+    from src.repository.crud.question import QuestionAttemptCRUDRepository
+    from src.repository.crud.summary_report import SummaryReportCRUDRepository
+    from src.services.analysis import analysis_service
+    from src.services.summary_report_v2 import SummaryReportServiceV2
+    from src.models.db.interview import Interview
+    from src.worker.database import get_session
+
+    session = get_session()
+    try:
+        interview = await session.get(Interview, interview_id)
+        if interview is None:
+            return {"status": "missing"}
+        repo = QuestionAttemptCRUDRepository(async_session=session)
+        attempts = await repo.list_by_interview(interview_id=interview.id)
+        busy = any(
+            a.answer_saved_at is not None and a.transcription_status in ("pending", "processing")
+            for a in attempts
+        )
+        if busy and int(ctx.get("job_try", 1)) < REPORT_MAX_TRIES:
+            raise Retry(defer=REPORT_WAIT_SECONDS)
+        analyzed = await analysis_service.ensure_recorded_attempts_analyzed(
+            question_attempts=attempts, user_id=interview.user_id, db=session, logger=logger,
+        )
+        if analyzed:
+            attempts = await repo.list_by_interview(interview_id=interview.id)
+        questions = await InterviewQuestionCRUDRepository(session).list_by_interview(interview_id=interview.id)
+        owner = await session.get(User, interview.user_id)
+        result = await SummaryReportServiceV2(session).generate_for_interview_lite(
+            interview.id, attempts, interview.track,
+            any(q.resume_used for q in questions) if questions else None,
+            getattr(owner, "name", None),
+        )
+        await SummaryReportCRUDRepository(session).upsert(interview_id=interview.id, report_json=result)
+        await session.commit()
+        return {"status": "done", "interview_id": interview.id}
     finally:
         await session.close()
 
@@ -511,6 +627,7 @@ async def submit_resume_score_task(
     resume_score: int,
     request_id: str,
     target_role: str | None = None,
+    event_id: str | None = None,
 ) -> None:
     """Wraps submit_resume_score_to_barabari for arq. Converts a plain
     exception into arq.worker.Retry with an escalating delay (2s, 4s, ...) so
@@ -523,10 +640,27 @@ async def submit_resume_score_task(
             resume_score=resume_score,
             request_id=request_id,
             target_role=target_role,
+            event_id=event_id,
         )
+    except PermanentCallbackError:
+        # Retrying cannot fix a 4xx; log it once and stop.
+        logger.exception("RequestId: %s | resume-score callback refused permanently", request_id)
+        return
     except Exception as exc:
         job_try = ctx.get("job_try", 1)
         raise Retry(defer=2 * job_try) from exc
+
+
+async def submit_batch_choice_task(ctx: dict, *, email: str, batch_key: str, request_id: str) -> None:
+    """Tells Sampark which batch a learner chose. Retries with a growing delay, like the
+    resume-score callback; WorkerSettings.max_tries caps the attempts."""
+    try:
+        await submit_batch_choice_to_sampark(email=email, batch_key=batch_key, request_id=request_id)
+    except PermanentCallbackError:
+        logger.exception("RequestId: %s | batch-choice callback refused permanently", request_id)
+        return
+    except Exception as exc:
+        raise Retry(defer=2 * ctx.get("job_try", 1)) from exc
 
 
 async def process_bulk_ats_candidate_task(ctx: dict, *, candidate_id: int) -> dict:
@@ -653,6 +787,13 @@ async def process_bulk_ats_candidate_task(ctx: dict, *, candidate_id: int) -> di
             (job_profile.skills or []) if job_profile else (batch.required_skills or [])
         )
         preferred_skills = batch.preferred_skills or []
+        require_project_links = (
+            (batch.rubric_snapshot or {}).get("require_project_links")
+            if isinstance(batch.rubric_snapshot, dict)
+            else (batch.weight_overrides or {}).get("require_project_links")
+            if isinstance(batch.weight_overrides, dict)
+            else None
+        )
 
         try:
             result = await run_candidate_pipeline(
@@ -667,7 +808,8 @@ async def process_bulk_ats_candidate_task(ctx: dict, *, candidate_id: int) -> di
                 preferred_skills=preferred_skills,
                 experience_mode=batch.experience_mode,
                 weight_overrides=batch.weight_overrides,
-                jev_provider=get_jev_provider(),
+                jev_provider=get_jev_provider(cohort_key=f"batch:{batch.id}"),
+                require_project_links=require_project_links,
             )
         except Exception as exc:
             logger.exception(
@@ -1022,3 +1164,43 @@ async def sweep_stalled_answer_transcriptions_task(ctx: dict) -> dict:
         return {"scanned": len(stale_attempts), "requeued": requeued}
     finally:
         await session.close()
+
+
+async def synchronize_sampark_enrollments_task(ctx: dict):
+    from src.repository.database import async_db
+    from src.services.sampark_enrollment_sync import synchronize
+
+    session = async_db.get_session()
+    try:
+        return await synchronize(session)
+    except Exception:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()
+
+
+async def dispatch_notification_deliveries_task(ctx: dict):
+    """Send due interview emails and reminders; retry failures; supersede stale ones."""
+    from src.repository.database import async_db
+    from src.services.notifications import dispatch_due
+
+    session = async_db.get_session()
+    try:
+        return await dispatch_due(session)
+    except Exception:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()
+
+
+async def refresh_dashboard_aggregate_task(
+    ctx: dict, *, key: str, handler_name: str, filters: dict, user_id: int
+) -> None:
+    """Recompute a stale staff dashboard view off the web server (see
+    api/routes/analytics_v2.py). Staff keep seeing the previous minute's
+    numbers until this finishes."""
+    from src.api.routes.analytics_v2 import refresh_dashboard_aggregate
+
+    await refresh_dashboard_aggregate(key, handler_name, filters, user_id)

@@ -35,6 +35,18 @@ class BulkATSExperienceMode(str, _Enum):
     EXPERIENCED = "experienced"
 
 
+class BulkATSHandoffStatus(str, _Enum):
+    SCREENED = "screened"
+    IN_PROGRAM_REVIEW = "in_program_review"
+    APPROVED_FOR_PLACEMENT = "approved_for_placement"
+    SHARED_WITH_PLACEMENT = "shared_with_placement"
+    ACCEPTED_IN_PLACEMENT = "accepted_in_placement"
+    REJECTED = "rejected"
+    NEEDS_INFO = "needs_info"
+    REFERRED_TO_HR = "referred_to_hr"
+    ARCHIVED = "archived"
+
+
 class BulkATSBatch(Base):  # type: ignore
     """One recruiter-initiated bulk screening run against a role profile.
 
@@ -57,6 +69,12 @@ class BulkATSBatch(Base):  # type: ignore
 
     job_profile_id: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
         sqlalchemy.ForeignKey("job_profile.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # The opening this screening run was for, if linked (pack F25).
+    opportunity_id: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("opportunity.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
@@ -277,6 +295,35 @@ class BulkATSCandidate(Base):  # type: ignore
         sqlalchemy.ForeignKey("bulk_ats_candidate.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
+    # Program -> Placement Hand-off lifecycle
+    handoff_status: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=50),
+        nullable=False,
+        server_default=BulkATSHandoffStatus.SCREENED.value,
+        index=True,
+    )
+    program_readiness_score: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Integer, nullable=True
+    )
+    program_feedback_notes: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
+    program_reviewed_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    program_reviewed_at: SQLAlchemyMapped[datetime.datetime | None] = (
+        sqlalchemy_mapped_column(sqlalchemy.DateTime(timezone=True), nullable=True)
+    )
+    placement_notes: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
+    placement_assigned_companies: SQLAlchemyMapped[list | None] = (
+        sqlalchemy_mapped_column(JSONB, nullable=True, server_default=sqlalchemy.text("'[]'::jsonb"))
+    )
+
+    handoff_shared_at: SQLAlchemyMapped[datetime.datetime | None] = sqlalchemy_mapped_column(sqlalchemy.DateTime(timezone=True))
+    placement_decided_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(sqlalchemy.Integer)
+    placement_decided_at: SQLAlchemyMapped[datetime.datetime | None] = sqlalchemy_mapped_column(sqlalchemy.DateTime(timezone=True))
     created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
         sqlalchemy.DateTime(timezone=True),
         nullable=False,
@@ -316,8 +363,57 @@ class BulkATSCandidate(Base):  # type: ignore
             "('not_interviewed', 'interviewed', 'advanced', 'rejected', 'hired', 'withdrew')",
             name="chk_bulk_ats_candidate_interview_outcome",
         ),
+        sqlalchemy.CheckConstraint(
+            "handoff_status IN ('screened', 'in_program_review', 'approved_for_placement', 'shared_with_placement', 'accepted_in_placement', 'rejected', 'needs_info', 'referred_to_hr', 'archived')",
+            name="chk_bulk_ats_candidate_handoff_status",
+        ),
+        sqlalchemy.CheckConstraint(
+            "program_readiness_score IS NULL OR (program_readiness_score >= 1 AND program_readiness_score <= 10)",
+            name="chk_bulk_ats_candidate_readiness_score",
+        ),
     )
     __mapper_args__ = {"eager_defaults": True}
+
+
+class BulkATSHandoffMessage(Base):  # type: ignore
+    """One step in a candidate's journey from Program to Placement, in plain order."""
+
+    __tablename__ = "bulk_ats_handoff_message"
+
+    id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(sqlalchemy.Integer, primary_key=True)
+    candidate_id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("bulk_ats_candidate.id", ondelete="CASCADE"), index=True
+    )
+    author_id: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL")
+    )
+    author_name: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.String(255))
+    kind: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.String(16))
+    body: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.Text)
+    created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True), server_default=sqlalchemy.func.now()
+    )
+
+
+class BulkATSPitch(Base):  # type: ignore
+    """One email to a company. Delivered says whether it really went."""
+
+    __tablename__ = "bulk_ats_pitch"
+
+    id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(sqlalchemy.Integer, primary_key=True)
+    candidate_id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("bulk_ats_candidate.id", ondelete="CASCADE"), index=True
+    )
+    company_name: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.String(255))
+    hr_name: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.String(255))
+    hr_email: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(sqlalchemy.String(255))
+    custom_notes: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(sqlalchemy.Text)
+    include_resume_links: SQLAlchemyMapped[bool] = sqlalchemy_mapped_column(sqlalchemy.Boolean, server_default=sqlalchemy.true())
+    delivered: SQLAlchemyMapped[bool] = sqlalchemy_mapped_column(sqlalchemy.Boolean, server_default=sqlalchemy.false())
+    sent_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"))
+    created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True), server_default=sqlalchemy.func.now()
+    )
 
 
 class BulkATSAuditEvent(Base):  # type: ignore

@@ -24,8 +24,29 @@ from src.api.routes.analytics_v2 import router as analytics_v2_router
 from src.api.routes.ai_resume import router as ai_resume_router
 from src.api.routes.resume_builder import router as resume_builder_router
 from src.api.routes.bulk_ats import router as bulk_ats_router
+from src.api.routes.bulk_ats_handoff import router as bulk_ats_handoff_router
 from src.api.routes.teams_v2 import router as teams_v2_router
 from src.api.routes.practice_dashboard import router as practice_dashboard_router
+from src.api.routes.course_workspace import router as course_workspace_router
+from src.api.routes.cohorts import router as cohorts_router
+from src.api.dependencies.features import feature_gate
+from src.api.routes.feature_access import router as feature_access_router
+from src.api.routes.staff_access import router as staff_access_router
+from src.api.routes.coaching_assignments import router as coaching_assignments_router
+from src.api.routes.coaching_hub import router as coaching_hub_router
+from src.api.routes.course_shortlists import router as course_shortlists_router
+from src.api.routes.learner_hub import router as learner_hub_router
+from src.api.routes.learners import router as learners_router
+from src.api.routes.learning_plans import router as learning_plans_router
+from src.api.routes.notifications import router as notifications_router
+from src.api.routes.operations import router as operations_router
+from src.api.routes.opportunities import router as opportunities_router
+from src.api.routes.opportunity_handoff import router as opportunity_handoff_router
+from src.api.routes.opportunity_selection import router as opportunity_selection_router
+from src.api.routes.practice_templates import router as practice_templates_router
+from src.api.routes.product_session import router as product_session_router
+from src.api.routes.student_placement import router as student_placement_router
+from src.api.routes.writing_assist import router as writing_assist_router
 
 router = fastapi.APIRouter()
 
@@ -55,7 +76,27 @@ router.include_router(router=analytics_router)
 router.include_router(router=analytics_v2_router)
 router.include_router(router=ai_resume_router)
 router.include_router(router=resume_builder_router)
-router.include_router(router=bulk_ats_router)
-router.include_router(router=teams_v2_router)
-router.include_router(router=practice_dashboard_router)
+router.include_router(router=bulk_ats_handoff_router, dependencies=[fastapi.Depends(feature_gate("bulk_ats"))])
+router.include_router(router=bulk_ats_router, dependencies=[fastapi.Depends(feature_gate("bulk_ats"))])
+router.include_router(router=teams_v2_router, dependencies=[fastapi.Depends(feature_gate("teams"))])
+router.include_router(router=practice_dashboard_router, dependencies=[fastapi.Depends(feature_gate("practice_coaching"))])
+router.include_router(router=course_workspace_router, dependencies=[fastapi.Depends(feature_gate("course_workspace"))])
+router.include_router(router=cohorts_router, dependencies=[fastapi.Depends(feature_gate("course_workspace"))])
+router.include_router(router=feature_access_router)
+router.include_router(router=staff_access_router)
+router.include_router(router=coaching_assignments_router)
+router.include_router(router=coaching_hub_router)
+router.include_router(router=course_shortlists_router)
+router.include_router(router=learner_hub_router)
+router.include_router(router=learners_router)
+router.include_router(router=learning_plans_router)
+router.include_router(router=notifications_router)
+router.include_router(router=operations_router)
+router.include_router(router=opportunities_router)
+router.include_router(router=opportunity_handoff_router)
+router.include_router(router=opportunity_selection_router)
+router.include_router(router=practice_templates_router)
+router.include_router(router=product_session_router)
+router.include_router(router=student_placement_router)
+router.include_router(router=writing_assist_router)
 # //working on staging

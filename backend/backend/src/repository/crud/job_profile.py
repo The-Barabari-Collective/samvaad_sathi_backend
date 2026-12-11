@@ -59,22 +59,147 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         *,
         category: Optional[str] = None,
         limit: Optional[int] = None,
+        offset: int = 0,
         is_admin: bool = False,
         interview_mode: Optional[str] = None,
+        search: Optional[str] = None,
+        status: Optional[JobProfileStatus] = None,
     ) -> List[JobProfile]:
         from sqlalchemy.orm import selectinload
         query = select(JobProfile).options(selectinload(JobProfile.questions)).order_by(JobProfile.created_at.desc())
         
         if not is_admin:
             query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
+        if status is not None and not hasattr(status, "default"):
+            query = query.where(JobProfile.status == status)
         if category:
             query = query.where(JobProfile.category == category)
         if interview_mode:
             query = query.where(JobProfile.interview_mode == interview_mode)
+        if search and not hasattr(search, "default") and search.strip():
+            query = query.where(JobProfile.job_name.ilike(f"%{search.strip()}%"))
+        if offset:
+            query = query.offset(offset)
         if limit is not None:
             query = query.limit(limit)
         result = await self.async_session.execute(query)
         return list(result.scalars().all())
+
+    async def count_profiles(
+        self,
+        *,
+        category: Optional[str] = None,
+        is_admin: bool = False,
+        interview_mode: Optional[str] = None,
+        search: Optional[str] = None,
+        status: Optional[JobProfileStatus] = None,
+    ) -> int:
+        query = select(func.count(JobProfile.id))
+        if not is_admin:
+            query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
+        if status is not None and not hasattr(status, "default"):
+            query = query.where(JobProfile.status == status)
+        if category:
+            query = query.where(JobProfile.category == category)
+        if interview_mode:
+            query = query.where(JobProfile.interview_mode == interview_mode)
+        if search and not hasattr(search, "default") and search.strip():
+            query = query.where(JobProfile.job_name.ilike(f"%{search.strip()}%"))
+        return int((await self.async_session.execute(query)).scalar() or 0)
+
+    async def status_counts(
+        self,
+        *,
+        category: Optional[str] = None,
+        is_admin: bool = False,
+        interview_mode: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> dict[str, int]:
+        query = select(JobProfile.status, func.count(JobProfile.id)).group_by(JobProfile.status)
+        if not is_admin:
+            query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
+        if category:
+            query = query.where(JobProfile.category == category)
+        if interview_mode:
+            query = query.where(JobProfile.interview_mode == interview_mode)
+        if search and not hasattr(search, "default") and search.strip():
+            query = query.where(JobProfile.job_name.ilike(f"%{search.strip()}%"))
+        rows = (await self.async_session.execute(query)).all()
+        counts = {member.value: 0 for member in JobProfileStatus}
+        for row_status, number in rows:
+            counts[getattr(row_status, "value", str(row_status))] = int(number)
+        return counts
+
+    async def get_practice_for_update(
+        self, profile_id: int, *, editable: bool = False
+    ) -> Optional[JobProfile]:
+        import datetime
+        import fastapi
+
+        result = await self.async_session.execute(
+            select(JobProfile)
+            .where(JobProfile.id == profile_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        profile = result.scalar_one_or_none()
+        if profile is not None and profile.interview_mode != "practice":
+            raise fastapi.HTTPException(
+                409,
+                "This is an assessment. Use the assessment creator; existing purpose cannot be changed here.",
+            )
+        if profile is not None and editable and (
+            profile.status == JobProfileStatus.PUBLISHED
+            or isinstance(getattr(profile, "published_at", None), datetime.datetime)
+        ):
+            raise fastapi.HTTPException(
+                409,
+                "Published content is immutable. Create a new draft copy to make changes.",
+            )
+        return profile
+
+    async def clone_profile(self, profile_id: int, *, user_id: int, purpose: str):
+        import copy
+        import fastapi
+        from sqlalchemy.orm import selectinload
+
+        result = await self.async_session.execute(
+            select(JobProfile)
+            .options(selectinload(JobProfile.questions))
+            .where(JobProfile.id == profile_id)
+            .with_for_update()
+        )
+        profile = result.scalar_one_or_none()
+        if profile is None:
+            raise fastapi.HTTPException(404, "Template not found")
+        if profile.interview_mode != purpose:
+            raise fastapi.HTTPException(409, "A new version must keep its original purpose.")
+        fields = (
+            "job_name", "job_description", "company_name", "experience_level",
+            "skills", "additional_context", "category", "employment_type",
+            "interview_mode", "questions_per_interview", "authoring_mode", "course_ids",
+        )
+        draft = JobProfile(
+            **{field: copy.deepcopy(getattr(profile, field)) for field in fields},
+            parent_profile_id=profile.id,
+            status=JobProfileStatus.DRAFT,
+            created_by=user_id,
+        )
+        self.async_session.add(draft)
+        await self.async_session.flush()
+        qfields = (
+            "question_text", "level", "difficulty", "question_type", "is_ai_generated",
+            "keywords", "concepts_covered", "expected_answer", "example_output", "audio_url",
+        )
+        for q in profile.questions:
+            self.async_session.add(
+                JobProfileQuestion(
+                    job_profile_id=draft.id,
+                    **{field: copy.deepcopy(getattr(q, field)) for field in qfields},
+                )
+            )
+        await self.async_session.commit()
+        return await self.get_by_id(job_profile_id=draft.id)
 
     async def create_profile(
         self,

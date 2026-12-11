@@ -51,6 +51,15 @@ class User(Base):  # type: ignore
         sqlalchemy.String(length=256), nullable=True, doc="Name of University / College"
     )
 
+    # Staff-editable contact number, shown on their profile. Students do not use it.
+    contact_number: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=20), nullable=True
+    )
+    # True once the person changed their own display name, so sign-in no longer replaces it.
+    name_edited: SQLAlchemyMapped[bool] = sqlalchemy_mapped_column(
+        sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()
+    )
+
     # Store raw image bytes (≤5 MB recommended). In Postgres this maps to BYTEA.
     profile_picture: SQLAlchemyMapped[bytes | None] = sqlalchemy_mapped_column(sqlalchemy.LargeBinary, nullable=True)
 
@@ -59,6 +68,16 @@ class User(Base):  # type: ignore
         String,
         nullable=True,
     )
+    sampark_student_unique_id: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(sqlalchemy.String(128), nullable=True, unique=True)
+    enrollment_observed_at: SQLAlchemyMapped[datetime.datetime | None] = sqlalchemy_mapped_column(sqlalchemy.DateTime(timezone=True), nullable=True)
+    enrollment_source: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(sqlalchemy.String(32), nullable=True)
+    enrolled_course_ids: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(JSONB, nullable=True)
+
+    central_identity_id: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(sqlalchemy.String(128), nullable=True, unique=True)
+
+    # NULL preserves role defaults; an explicit empty object denies managed features.
+    feature_permissions: SQLAlchemyMapped[dict | None] = sqlalchemy_mapped_column(JSONB, nullable=True)
+    feature_permissions_version: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(sqlalchemy.Integer, nullable=False, server_default="0")
 
     # Years of experience (stored as float for partial years)
     years_experience: SQLAlchemyMapped[float | None] = sqlalchemy_mapped_column(sqlalchemy.Float, nullable=True)
@@ -109,4 +128,7 @@ class User(Base):  # type: ignore
     )
 
     __mapper_args__ = {"eager_defaults": True}
+    __table_args__ = (
+        sqlalchemy.Index("ix_user_enrolled_course_ids", "enrolled_course_ids", postgresql_using="gin"),
+    )
 

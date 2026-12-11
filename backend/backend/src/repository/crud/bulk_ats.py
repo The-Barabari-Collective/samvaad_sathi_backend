@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import datetime
 
-from sqlalchemy import select, func
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -88,8 +88,58 @@ class BulkATSCRUDRepository:
         )
         return result.scalar_one_or_none()
 
+    async def teammate_ids(self, user_id: int) -> set[int]:
+        """This person and everyone who shares an active team with them."""
+        from src.models.db.team import Team
+        from src.models.db.team_member import TeamMember
+
+        teams = (
+            select(TeamMember.team_id)
+            .join(Team, Team.id == TeamMember.team_id)
+            .where(TeamMember.user_id == user_id, TeamMember.status == "active", Team.status == "active")
+        )
+        rows = await self.session.execute(
+            select(TeamMember.user_id).where(TeamMember.team_id.in_(teams), TeamMember.status == "active")
+        )
+        return {user_id, *rows.scalars().all()}
+
+    async def is_assigned_reviewer(self, batch_id: int, user_id: int) -> bool:
+        found = await self.session.execute(
+            select(BulkATSCandidate.id)
+            .where(BulkATSCandidate.batch_id == batch_id, BulkATSCandidate.assigned_reviewer_id == user_id)
+            .limit(1)
+        )
+        return found.first() is not None
+
+    async def decision_counts(self, batch_ids: list[int]) -> dict[int, dict[str, int]]:
+        """How many resumes in each run wait for a person, for the runs list."""
+        if not batch_ids:
+            return {}
+        c = BulkATSCandidate
+        rows = await self.session.execute(
+            select(
+                c.batch_id,
+                func.count().label("total"),
+                func.count().filter(c.status.in_(["completed", "needs_review"]), c.reviewer_decision.is_(None)).label("decide"),
+                func.count().filter(c.reviewer_decision == "shortlist").label("shortlisted"),
+                func.count().filter(c.status.in_(["queued", "parsing", "evaluating"])).label("reading"),
+                func.count().filter(c.status == "failed").label("failed"),
+            )
+            .where(c.batch_id.in_(batch_ids), c.merged_into_id.is_(None))
+            .group_by(c.batch_id)
+        )
+        return {
+            r.batch_id: {"total": r.total, "decide": r.decide, "shortlisted": r.shortlisted, "reading": r.reading, "failed": r.failed}
+            for r in rows.all()
+        }
+
     async def list_batches(
-        self, *, created_by: int | None = None, limit: int = 100, offset: int = 0
+        self,
+        *,
+        created_by: int | None = None,
+        visible_to: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
     ) -> list[BulkATSBatch]:
         query = (
             select(BulkATSBatch)
@@ -99,6 +149,16 @@ class BulkATSCRUDRepository:
         )
         if created_by is not None:
             query = query.where(BulkATSBatch.created_by == created_by)
+        if visible_to is not None:
+            assigned = select(BulkATSCandidate.batch_id).where(
+                BulkATSCandidate.assigned_reviewer_id == visible_to
+            )
+            query = query.where(
+                or_(
+                    BulkATSBatch.created_by.in_(await self.teammate_ids(visible_to)),
+                    BulkATSBatch.id.in_(assigned),
+                )
+            )
         result = await self.session.execute(query)
         return list(result.scalars().all())
 
@@ -210,6 +270,7 @@ class BulkATSCRUDRepository:
         *,
         batch_id: int,
         status: str | None = None,
+        handoff_status: str | None = None,
         limit: int = 100,
         offset: int = 0,
         sort: str = "score",
@@ -221,6 +282,8 @@ class BulkATSCRUDRepository:
         )
         if status:
             query = query.where(BulkATSCandidate.status == status)
+        if handoff_status:
+            query = query.where(BulkATSCandidate.handoff_status == handoff_status)
         if assigned_reviewer_id is not None:
             query = query.where(
                 BulkATSCandidate.assigned_reviewer_id == assigned_reviewer_id
@@ -252,6 +315,7 @@ class BulkATSCRUDRepository:
         *,
         batch_id: int,
         status: str | None = None,
+        handoff_status: str | None = None,
         assigned_reviewer_id: int | None = None,
     ) -> int:
         query = (
@@ -264,6 +328,8 @@ class BulkATSCRUDRepository:
         )
         if status:
             query = query.where(BulkATSCandidate.status == status)
+        if handoff_status:
+            query = query.where(BulkATSCandidate.handoff_status == handoff_status)
         if assigned_reviewer_id is not None:
             query = query.where(
                 BulkATSCandidate.assigned_reviewer_id == assigned_reviewer_id
@@ -412,6 +478,55 @@ class BulkATSCRUDRepository:
         candidate.reviewed_by = reviewed_by
         if assigned_reviewer_id is not None:
             candidate.assigned_reviewer_id = assigned_reviewer_id
+        await self.session.commit()
+        await self.session.refresh(candidate)
+        return candidate
+
+    async def update_program_review(
+        self,
+        candidate_id: int,
+        *,
+        readiness_score: int | None = None,
+        feedback_notes: str | None = None,
+        handoff_status: str | None = None,
+        reviewer_id: int | None = None,
+    ) -> BulkATSCandidate | None:
+        candidate = await self.get_candidate(candidate_id)
+        if candidate is None:
+            return None
+        if readiness_score is not None:
+            candidate.program_readiness_score = readiness_score
+        if feedback_notes is not None:
+            candidate.program_feedback_notes = feedback_notes
+        if handoff_status is not None:
+            candidate.handoff_status = handoff_status
+        candidate.program_reviewed_by = reviewer_id
+        candidate.program_reviewed_at = datetime.datetime.now(datetime.timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(candidate)
+        return candidate
+
+    async def update_placement_handoff(
+        self,
+        candidate_id: int,
+        *,
+        placement_notes: str | None = None,
+        assigned_companies: list[str] | None = None,
+        handoff_status: str | None = None,
+    ) -> BulkATSCandidate | None:
+        candidate = await self.get_candidate(candidate_id)
+        if candidate is None:
+            return None
+        if placement_notes is not None:
+            candidate.placement_notes = placement_notes
+        if assigned_companies is not None:
+            current_companies = list(candidate.placement_assigned_companies or [])
+            for comp in assigned_companies:
+                if comp and comp not in current_companies:
+                    current_companies.append(comp)
+            candidate.placement_assigned_companies = current_companies
+        if handoff_status is not None:
+            candidate.handoff_status = handoff_status
         await self.session.commit()
         await self.session.refresh(candidate)
         return candidate

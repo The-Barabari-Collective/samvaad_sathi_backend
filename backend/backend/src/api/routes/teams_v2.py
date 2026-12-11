@@ -6,6 +6,8 @@ from sqlalchemy.exc import IntegrityError
 from src.api.dependencies.admin import (
     get_current_admin_user,
     get_current_super_admin_user,
+    get_user_active_memberships,
+    is_admin_user,
     is_super_admin_user,
     is_team_authorized_user,
     check_team_permission,
@@ -19,11 +21,17 @@ from src.models.schemas.teams_v2 import (
     TeamMemberCreate,
     TeamMemberUpdate,
     TeamMemberRecycleBinResponse,
+    TeamsSummaryResponse,
 )
 from src.repository.crud.team_v2 import TeamCRUDRepository, TeamDeleteStatus
 from src.models.db.user import User
 from src.utilities.exceptions.database import EntityDoesNotExist, EntityAlreadyExists
-from src.services.central_auth_service import CentralAuthProvisioningError, CentralAuthReconciliationError
+from src.services.central_auth_service import (
+    CentralAuthCrossProductError,
+    CentralAuthNonStaffAccountError,
+    CentralAuthProvisioningError,
+    CentralAuthReconciliationError,
+)
 
 router = fastapi.APIRouter(prefix="/v2/teams", tags=["teams-v2"])
 
@@ -36,13 +44,20 @@ router = fastapi.APIRouter(prefix="/v2/teams", tags=["teams-v2"])
 )
 async def get_all_teams(
     status: str = fastapi.Query("active", description="Status of the team (active/deleted)"),
-    current_user: User = fastapi.Depends(get_current_user),
+    current_user: User = fastapi.Depends(get_current_admin_user),
     team_repo: TeamCRUDRepository = fastapi.Depends(get_repository(repo_type=TeamCRUDRepository)),
 ) -> List[TeamResponse]:
     # Prevent query-parameter status bypass: non-super-admins cannot inspect deleted teams
     if status != "active" and not is_super_admin_user(current_user):
         status = "active"
     teams = await team_repo.get_all_teams(status=status)
+    if not is_admin_user(current_user) and getattr(team_repo, "async_session", None) is not None:
+        memberships = await get_user_active_memberships(current_user.id, team_repo.async_session)
+        allowed_team_ids = {
+            (item[0].team_id if isinstance(item, (tuple, list)) or hasattr(item, "__getitem__") else item.team_id)
+            for item in memberships
+        }
+        teams = [t for t in teams if t.get("id") in allowed_team_ids]
     return [TeamResponse(**t) for t in teams]
 
 @router.get(
@@ -73,6 +88,28 @@ async def create_team(
 ) -> TeamResponse:
     team = await team_repo.create_team(team_data)
     return TeamResponse(**team)
+
+@router.get(
+    path="/summary",
+    name="teams:get_summary",
+    response_model=TeamsSummaryResponse,
+    status_code=fastapi.status.HTTP_200_OK,
+    summary="Get teams governance summary",
+)
+async def get_teams_summary(
+    current_user: User = fastapi.Depends(get_current_user),
+    team_repo: TeamCRUDRepository = fastapi.Depends(get_repository(repo_type=TeamCRUDRepository)),
+) -> TeamsSummaryResponse:
+    if not is_admin_user(current_user) and getattr(team_repo, "async_session", None) is not None:
+        memberships = await get_user_active_memberships(current_user.id, team_repo.async_session)
+        allowed_team_ids = {
+            (item[0].team_id if isinstance(item, (tuple, list)) or hasattr(item, "__getitem__") else item.team_id)
+            for item in memberships
+        }
+        summary = await team_repo.get_teams_summary(allowed_team_ids=allowed_team_ids)
+    else:
+        summary = await team_repo.get_teams_summary()
+    return TeamsSummaryResponse(**summary)
 
 @router.delete(
     path="/{team_id}",
@@ -120,7 +157,10 @@ async def permanent_delete_team(
     current_user: User = fastapi.Depends(get_current_super_admin_user),
     team_repo: TeamCRUDRepository = fastapi.Depends(get_repository(repo_type=TeamCRUDRepository)),
 ):
-    success = await team_repo.permanent_delete_team(team_id)
+    try:
+        success = await team_repo.permanent_delete_team(team_id)
+    except CentralAuthProvisioningError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_502_BAD_GATEWAY, detail=str(e))
     if not success:
         raise fastapi.HTTPException(status_code=404, detail="Team not found")
     return None
@@ -176,6 +216,10 @@ async def add_member(
     except EntityAlreadyExists:
         raise fastapi.HTTPException(status_code=400, detail="User is already an active member of this team.")
     except CentralAuthReconciliationError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
+    except CentralAuthCrossProductError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
+    except CentralAuthNonStaffAccountError as e:
         raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
     except CentralAuthProvisioningError as e:
         raise fastapi.HTTPException(status_code=fastapi.status.HTTP_502_BAD_GATEWAY, detail=str(e))
@@ -260,6 +304,14 @@ async def update_member(
         if not updated_member:
             raise fastapi.HTTPException(status_code=404, detail="Member not found")
         return TeamMemberResponse(**updated_member)
+    except CentralAuthReconciliationError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
+    except CentralAuthCrossProductError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
+    except CentralAuthNonStaffAccountError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_409_CONFLICT, detail=str(e))
+    except CentralAuthProvisioningError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_502_BAD_GATEWAY, detail=str(e))
     except ValueError as e:
         raise fastapi.HTTPException(status_code=400, detail=str(e))
     except IntegrityError as e:
@@ -307,7 +359,10 @@ async def permanent_delete_member(
             status_code=fastapi.status.HTTP_403_FORBIDDEN,
             detail="Team Lead or Administrator access required to manage members.",
         )
-    success = await team_repo.permanent_delete_member(team_id, member_id)
+    try:
+        success = await team_repo.permanent_delete_member(team_id, member_id)
+    except CentralAuthProvisioningError as e:
+        raise fastapi.HTTPException(status_code=fastapi.status.HTTP_502_BAD_GATEWAY, detail=str(e))
     if not success:
         raise fastapi.HTTPException(status_code=404, detail="Member not found")
     return None
