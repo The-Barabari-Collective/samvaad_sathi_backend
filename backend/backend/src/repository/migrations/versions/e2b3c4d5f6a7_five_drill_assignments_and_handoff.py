@@ -16,12 +16,6 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.drop_constraint("ck_coaching_assignment_module", "coaching_assignment", type_="check")
-    op.create_check_constraint(
-        "ck_coaching_assignment_module",
-        "coaching_assignment",
-        "module IN ('warm_up', 'think_fast', 'pronunciation', 'structure', 'pace')",
-    )
     op.add_column("coaching_assignment", sa.Column("evidence_kind", sa.String(24), nullable=True))
     op.add_column("coaching_assignment", sa.Column("evidence_id", sa.Integer(), nullable=True))
     op.create_index(
@@ -71,7 +65,3 @@ def downgrade() -> None:
     op.drop_index("uq_coaching_assignment_evidence", table_name="coaching_assignment")
     op.drop_column("coaching_assignment", "evidence_id")
     op.drop_column("coaching_assignment", "evidence_kind")
-    op.drop_constraint("ck_coaching_assignment_module", "coaching_assignment", type_="check")
-    op.create_check_constraint(
-        "ck_coaching_assignment_module", "coaching_assignment", "module IN ('warm_up', 'think_fast')"
-    )

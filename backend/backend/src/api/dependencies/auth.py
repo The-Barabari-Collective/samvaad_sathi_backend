@@ -93,19 +93,32 @@ async def get_current_user(
                 detail="Access to Samvaad Saathi has been revoked",
             )
     except SsoTokenError as exc:
-        # The caller only ever sees a generic 401; record the real reason server-side so a
-        # rejected login can be diagnosed (bad signature, expired, or a role not allowed).
-        logger.warning(
-            "SSO token rejected on %s: %s (%s)",
-            getattr(getattr(request, "url", None), "path", "?"),
-            exc,
-            _describe_unverified_token(token),
-        )
-        raise fastapi.HTTPException(
-            status_code=fastapi.status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        # Fallback for backup staff login (/samvaad/login) tokens signed locally.
+        try:
+            from jose import jwt as jose_jwt
+
+            payload = jose_jwt.decode(
+                token=token,
+                key=settings.JWT_SECRET_KEY,
+                algorithms=[settings.JWT_ALGORITHM],
+            )
+            email = payload.get("email") or payload.get("username")
+            if not email:
+                raise ValueError("Missing email in token payload")
+            claims = payload
+            token_source = "local_compatibility"
+        except Exception:
+            logger.warning(
+                "SSO token rejected on %s: %s (%s)",
+                getattr(getattr(request, "url", None), "path", "?"),
+                exc,
+                _describe_unverified_token(token),
+            )
+            raise fastapi.HTTPException(
+                status_code=fastapi.status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication credentials",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     timer = step("db_user")
     timer.__enter__()

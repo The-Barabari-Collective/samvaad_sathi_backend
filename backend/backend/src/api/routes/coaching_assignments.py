@@ -31,7 +31,7 @@ router = fastapi.APIRouter(
 
 class AssignmentCreate(BaseModel):
     request_key: UUID
-    module: Literal["warm_up", "think_fast", "pronunciation", "structure", "pace"]
+    module: Literal["warm_up", "think_fast"]
     reason: str = Field(min_length=10, max_length=1000)
     note: str | None = Field(default=None, max_length=2000)
     due_date: datetime.date | None = None

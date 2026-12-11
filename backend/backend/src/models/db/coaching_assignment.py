@@ -17,7 +17,7 @@ class CoachingAssignment(Base):
             name="ck_coaching_assignment_status",
         ),
         sa.CheckConstraint(
-            "module IN ('warm_up', 'think_fast', 'pronunciation', 'structure', 'pace')",
+            "module IN ('warm_up', 'think_fast')",
             name="ck_coaching_assignment_module",
         ),
         sa.CheckConstraint("version >= 1", name="ck_coaching_assignment_version"),

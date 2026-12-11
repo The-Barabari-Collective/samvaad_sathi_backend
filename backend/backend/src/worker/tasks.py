@@ -292,8 +292,6 @@ async def generate_questions_task(
     job_profile_id: int,
     levels: list[dict],
     knowledge_reference_context: str | None = None,
-    generation_token: str | None = None,
-    expected_revision: int | None = None,
 ) -> dict:
     """Generate interview questions for a job profile and persist them to the DB.
 
@@ -303,48 +301,40 @@ async def generate_questions_task(
     """
     from src.repository.crud.job_profile import JobProfileCRUDRepository
     from src.repository.database import async_db
-    from src.services.question_generation import generate_question_levels
-    from src.services.question_generation_failures import safe_generation_failure_message
+    from src.services.question_generation import generate_questions_for_level
 
     session = async_db.get_session()
-    repo = JobProfileCRUDRepository(async_session=session)
     try:
+        repo = JobProfileCRUDRepository(async_session=session)
         profile = await repo.get_by_id(job_profile_id=job_profile_id)
         if profile is None:
             raise ValueError(f"Job profile {job_profile_id} not found")
 
-        repo.require_unpublished(profile)
         track = profile.job_name
         context_text = profile.job_description
         skills_list = profile.skills or []
-        # The LLM call must not keep the database transaction open.  A rollback
-        # expires ORM attributes, however, and touching an expired attribute in
-        # async SQLAlchemy attempts implicit I/O outside greenlet_spawn.  Copy
-        # every profile value the worker needs before releasing the transaction.
-        experience_level = profile.experience_level
-        category = profile.category
-        existing: dict[int, list[str]] = {}
-        for question in await repo.get_job_profile_questions(job_profile_id):
-            existing.setdefault(question.level, []).append(question.question_text)
 
-        await session.rollback()
-        results = await generate_question_levels(
-            levels=levels,
-            track=track,
-            context_text=context_text,
-            skills_list=skills_list,
-            experience_level=experience_level,
-            category=category,
-            knowledge_reference_context=knowledge_reference_context,
-            existing_questions=existing,
-        )
+        level_tasks = [
+            generate_questions_for_level(
+                level=l["level"],
+                count=l["count"],
+                track=track,
+                context_text=context_text,
+                skills_list=skills_list,
+                experience_level=profile.experience_level,
+                category=profile.category,
+                knowledge_reference_context=knowledge_reference_context,
+            )
+            for l in levels
+        ]
+        results = await asyncio.gather(*level_tasks)
 
         generated_questions_data = []
         for level_results in results:
             for level, difficulty, item in level_results:
                 generated_questions_data.append(
                     {
-                        "job_profile_id": job_profile_id,
+                        "job_profile_id": profile.id,
                         "question_text": item["text"],
                         "level": level,
                         "difficulty": difficulty,
@@ -357,30 +347,7 @@ async def generate_questions_task(
                     }
                 )
 
-        # Every requested level must get questions. A level a few short of the request is
-        # saved as it is (staff can add or regenerate); failing the whole bank wasted the work.
-        for level in levels:
-            got = sum(1 for q in generated_questions_data if q["level"] == level["level"])
-            if level["count"] and got == 0:
-                raise ValueError(
-                    "AI returned a short question bank; existing draft was preserved."
-                )
-            if got < level["count"]:
-                logger.warning(
-                    "generate_questions_task: level %s got %d of %d for job profile %d",
-                    level["level"], got, level["count"], job_profile_id,
-                )
-        db_questions = await repo.create_job_profile_questions(
-            generated_questions_data,
-            **(
-                {
-                    "expected_revision": expected_revision,
-                    "generation_token": generation_token,
-                }
-                if generation_token is not None
-                else {}
-            ),
-        )
+        db_questions = await repo.create_job_profile_questions(generated_questions_data)
         await session.commit()
         logger.info(
             "generate_questions_task: saved %d questions for job profile %d",
@@ -388,20 +355,8 @@ async def generate_questions_task(
             job_profile_id,
         )
         return {"count": len(db_questions)}
-    except Exception as exc:
-        logger.exception(
-            "Question generation failed for job_profile_id=%s token=%s",
-            job_profile_id,
-            generation_token,
-        )
+    except Exception:
         await session.rollback()
-        if generation_token is not None:
-            await repo.finish_generation(
-                job_profile_id,
-                generation_token,
-                "failed",
-                safe_generation_failure_message(exc),
-            )
         raise
     finally:
         await session.close()
@@ -464,7 +419,7 @@ async def process_answer_transcription_task(
 ) -> dict:
     """Transcribe one already-durable answer and publish its follow-up safely.
 
-    The checksum, answer version and claim timestamp fence all worker writes.  If a student records a newer
+    The checksum is the answer-version guard.  If a student records a newer
     answer while this job is queued, every write becomes a no-op rather than
     attaching stale text or feedback to the replacement recording.
     """
@@ -478,7 +433,6 @@ async def process_answer_transcription_task(
     from src.worker.database import get_session
 
     job_try = max(1, int(ctx.get("job_try", 1)))
-    processing_guard = None
 
     async def fail_or_retry(
         *, internal_reason: str, student_message: str, retryable: bool = True
@@ -487,18 +441,12 @@ async def process_answer_transcription_task(
             session = get_session()
             try:
                 repo = QuestionAttemptCRUDRepository(async_session=session)
-                updated = await repo.mark_transcription_pending(
+                await repo.mark_transcription_pending(
                     question_attempt_id=question_attempt_id,
                     checksum=checksum,
-                    processing_guard=processing_guard,
                 )
             finally:
                 await session.close()
-            if updated is None:
-                return {
-                    "status": "superseded",
-                    "question_attempt_id": question_attempt_id,
-                }
             logger.warning(
                 "Answer transcription retry | Attempt=%s | Try=%s | %s",
                 question_attempt_id,
@@ -510,16 +458,13 @@ async def process_answer_transcription_task(
         session = get_session()
         try:
             repo = QuestionAttemptCRUDRepository(async_session=session)
-            updated = await repo.mark_transcription_failed(
+            await repo.mark_transcription_failed(
                 question_attempt_id=question_attempt_id,
                 checksum=checksum,
                 error=student_message,
-                processing_guard=processing_guard,
             )
         finally:
             await session.close()
-        if updated is None:
-            return {"status": "superseded", "question_attempt_id": question_attempt_id}
         logger.error(
             "Answer transcription exhausted retries | Attempt=%s | %s",
             question_attempt_id,
@@ -543,25 +488,22 @@ async def process_answer_transcription_task(
                 "status": "already_transcribed",
                 "question_attempt_id": question_attempt_id,
             }
-        # Every execution, including ARQ redelivery, must win a new claim.
-        # A killed worker's claim is recovered by the stale-work sweep, never
-        # inherited based only on the queue retry counter.
-        claimed = await repo.mark_transcription_processing(
-            question_attempt_id=question_attempt_id,
-            checksum=checksum,
-            answer_version=attempt.answer_version,
+        object_key = attempt.audio_url
+        existing_transcription = attempt.transcription
+        # A retry may inherit `processing` when the previous worker was killed
+        # after claiming the row. First attempts still require the atomic
+        # pending -> processing transition, which prevents duplicate browser
+        # uploads from making duplicate provider calls.
+        claimed = (
+            attempt
+            if attempt.transcription_status == "processing" and job_try > 1
+            else await repo.mark_transcription_processing(
+                question_attempt_id=question_attempt_id,
+                checksum=checksum,
+            )
         )
         if claimed is None:
             return {"status": "superseded", "question_attempt_id": question_attempt_id}
-        processing_guard = (
-            checksum,
-            claimed.answer_version,
-            claimed.transcription_updated_at,
-        )
-        object_key = claimed.audio_url
-        existing_transcription = (
-            claimed.transcription if isinstance(claimed.transcription, dict) else None
-        )
     finally:
         await session.close()
 
@@ -622,7 +564,6 @@ async def process_answer_transcription_task(
                 transcription=transcription,
                 checksum=checksum,
                 finalize=False,
-                processing_guard=processing_guard,
             )
             if saved is None:
                 return {
@@ -650,18 +591,12 @@ async def process_answer_transcription_task(
     try:
         repo = QuestionAttemptCRUDRepository(async_session=session)
         current = await repo.get_by_id(question_attempt_id=question_attempt_id)
-        if (
-            current is None
-            or current.answer_checksum != checksum
-            or current.answer_version != processing_guard[1]
-            or current.transcription_status != "processing"
-            or current.transcription_updated_at != processing_guard[2]
-        ):
+        if current is None or current.answer_checksum != checksum:
             return {"status": "superseded", "question_attempt_id": question_attempt_id}
         try:
             follow_up_generated = bool(
                 await FollowUpService(async_session=session).handle_transcription_saved(
-                    question_attempt_id, processing_guard=processing_guard
+                    question_attempt_id
                 )
             )
         except Exception:  # noqa: BLE001
@@ -672,7 +607,6 @@ async def process_answer_transcription_task(
         completed = await repo.mark_transcription_complete(
             question_attempt_id=question_attempt_id,
             checksum=checksum,
-            processing_guard=processing_guard,
         )
         if completed is None:
             return {"status": "superseded", "question_attempt_id": question_attempt_id}
@@ -1175,16 +1109,14 @@ async def purge_expired_bulk_ats_batches_task(ctx: dict) -> dict:
 
 
 async def sweep_stalled_answer_transcriptions_task(ctx: dict) -> dict:
-    """Reserve and requeue stale pending/processing saved answers.
+    """Requeue answers left in ``processing`` by a killed worker.
 
     The compare-and-set claim in ``process_answer_transcription_task`` keeps
     normal retries idempotent. This sweep covers the gap where the worker dies
     after claiming the row but before arq can record a retry. It only touches
-    rows with a durable recording and stale pending/processing state.
+    rows with a durable recording and a stale processing timestamp.
     """
     from src.models.db.question_attempt import QuestionAttempt
-    from src.models.db.interview import Interview
-    from sqlalchemy import or_
     from src.repository.crud.question import QuestionAttemptCRUDRepository
     from src.repository.database import async_db
     from src.worker.queue import enqueue_job
@@ -1192,63 +1124,38 @@ async def sweep_stalled_answer_transcriptions_task(ctx: dict) -> dict:
     session = async_db.get_session()
     requeued = 0
     try:
-        cutoff = (
-            datetime.datetime.now(datetime.timezone.utc) - _TRANSCRIPTION_STALL_AFTER
-        )
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - _TRANSCRIPTION_STALL_AFTER
         result = await session.execute(
-            select(QuestionAttempt, Interview.user_id)
-            .join(Interview, Interview.id == QuestionAttempt.interview_id)
-            .where(
+            select(QuestionAttempt).where(
                 QuestionAttempt.answer_kind == "audio",
                 QuestionAttempt.audio_url.is_not(None),
                 QuestionAttempt.answer_checksum.is_not(None),
-                QuestionAttempt.transcription_status.in_(["pending", "processing"]),
-                or_(
-                    QuestionAttempt.transcription_updated_at.is_(None),
-                    QuestionAttempt.transcription_updated_at < cutoff,
-                ),
-            )
-            .order_by(
-                QuestionAttempt.transcription_updated_at.asc().nullsfirst(),
-                QuestionAttempt.id.asc(),
-            )
-            .limit(100)
+                QuestionAttempt.transcription_status == "processing",
+                QuestionAttempt.transcription_updated_at < cutoff,
+            ).limit(100)
         )
-        stale_attempts = list(result.all())
-        for attempt, user_id in stale_attempts:
+        stale_attempts = list(result.scalars().all())
+        for attempt in stale_attempts:
             repo = QuestionAttemptCRUDRepository(async_session=session)
-            checksum = attempt.answer_checksum
-            pending = await repo.reserve_transcription_retry(
+            pending = await repo.mark_transcription_pending(
                 question_attempt_id=attempt.id,
-                user_id=user_id,
-                checksum=checksum,
-                answer_version=attempt.answer_version or 0,
-                expected_status=attempt.transcription_status,
-                expected_updated_at=attempt.transcription_updated_at,
+                checksum=attempt.answer_checksum,
             )
             if pending is None:
                 continue
-            reserved_at = pending.transcription_updated_at
-            transcript = (
-                pending.transcription if isinstance(pending.transcription, dict) else {}
-            )
-            language = transcript.get("language", "en")
-            if language not in {"en", "hi"}:
-                language = "en"
             job_id = await enqueue_job(
                 "process_answer_transcription_task",
                 question_attempt_id=attempt.id,
-                checksum=checksum,
-                language=language,
+                checksum=attempt.answer_checksum,
+                language=(attempt.transcription or {}).get("language", "en"),
                 filename=f"answer-{attempt.id}",
             )
             if job_id:
                 requeued += 1
             else:
-                await repo.fail_transcription_retry_reservation(
+                await repo.mark_transcription_failed(
                     question_attempt_id=attempt.id,
-                    checksum=checksum,
-                    reserved_at=reserved_at,
+                    checksum=attempt.answer_checksum,
                     error=(
                         "Your answer is saved, but speech feedback could not be restarted. "
                         "Select Retry speech feedback."
