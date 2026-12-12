@@ -161,7 +161,9 @@
         "question-banks",
         "issues",
         "alerts",
+        "people",
         "teams",
+        "course-batches",
         "accommodations"
       ]
     },
@@ -216,7 +218,9 @@
         "question-banks",
         "issues",
         "alerts",
+        "people",
         "teams",
+        "course-batches",
         "accommodations"
       ]
     },

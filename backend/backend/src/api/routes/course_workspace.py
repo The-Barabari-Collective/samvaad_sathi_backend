@@ -95,15 +95,52 @@ def _audit(
     )
 
 
+async def _team_course_ids(
+    current_user: User, session, own_course_ids: list[str]
+) -> list[str]:
+    """Return sorted course IDs assigned to active members of the user's active teams."""
+    combined = set(own_course_ids)
+    if session is None or is_admin_user(current_user):
+        return sorted(combined)
+
+    memberships = await get_user_active_memberships(current_user.id, session)
+    team_ids = {
+        (item[0].team_id if isinstance(item, (tuple, list)) else item.team_id)
+        for item in memberships
+        if getattr(item[0] if isinstance(item, (tuple, list)) else item, "team_id", None)
+        is not None
+    }
+    if not team_ids:
+        return sorted(combined)
+
+    rows = (
+        await session.execute(
+            sa.select(TeamMember.course_ids).where(
+                TeamMember.team_id.in_(team_ids),
+                TeamMember.status == "active",
+            )
+        )
+    ).scalars().all()
+    for raw_ids in rows:
+        if isinstance(raw_ids, list):
+            for cid in raw_ids:
+                if isinstance(cid, str) and cid.strip():
+                    combined.add(cid.strip())
+    return sorted(combined)
+
+
 @router.get("/me")
 async def my_course_scope(
     current_user: User = fastapi.Depends(get_current_admin_user),
     session=fastapi.Depends(get_async_session),
 ):
     grants = await grants_for(current_user, session)
+    own_course_ids = sorted({c for g in grants for c in g.course_ids})
+    team_course_ids = await _team_course_ids(current_user, session, own_course_ids)
     return {
         "global_access": is_admin_user(current_user),
-        "course_ids": sorted({c for g in grants for c in g.course_ids}),
+        "course_ids": own_course_ids,
+        "team_course_ids": team_course_ids,
         "grants": [
             {
                 "course_ids": sorted(g.course_ids),

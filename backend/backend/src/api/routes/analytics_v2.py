@@ -57,6 +57,7 @@ from src.models.schemas.analytics_v2 import (
     TimeSeriesResponse,
 )
 from src.services.analytics import AnalyticsService
+from src.services.people import student_only
 
 
 COMMON_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -783,7 +784,7 @@ async def get_dashboard_recent_students(
     if allowed_colleges is not None and not allowed_colleges:
         limit_val = limit if isinstance(limit, int) else int(getattr(limit, "default", 10))
         return TablePageResponse(table_type="recent_students", items=[], page=1, limit=limit_val, total=0)
-    stmt = sqlalchemy.select(User)
+    stmt = sqlalchemy.select(User).where(student_only())
     if allowed_colleges is not None:
         stmt = stmt.where(User.university.in_(list(allowed_colleges)))
     stmt = stmt.order_by(User.created_at.desc()).limit(limit)
@@ -865,11 +866,10 @@ async def get_students_summary(
     completed_interviews = (await session.execute(completed_interviews_stmt)).scalar() or 0
 
     overview = system_metrics.get("overview", {})
+    total_students_stmt = sqlalchemy.select(sqlalchemy.func.count(User.id)).where(student_only())
     if allowed_colleges is not None:
-        total_students_stmt = sqlalchemy.select(sqlalchemy.func.count(User.id)).where(User.university.in_(list(allowed_colleges)))
-        total_students = int((await session.execute(total_students_stmt)).scalar() or 0)
-    else:
-        total_students = int(overview.get("total_users", 0))
+        total_students_stmt = total_students_stmt.where(User.university.in_(list(allowed_colleges)))
+    total_students = int((await session.execute(total_students_stmt)).scalar() or 0)
 
     kpis = [
         KpiCard(key="total_students", label="Total Students", value=total_students),
@@ -901,7 +901,7 @@ async def get_students_table(
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
-    users_stmt = sqlalchemy.select(User)
+    users_stmt = sqlalchemy.select(User).where(student_only())
     if college:
         users_stmt = users_stmt.where(User.university == college)
     elif allowed_colleges is not None:
@@ -1046,7 +1046,7 @@ async def get_student_college_filters(
     current_user: User = Depends(get_current_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
-    stmt = sqlalchemy.select(User.university).where(User.university.is_not(None)).distinct().order_by(User.university.asc())
+    stmt = sqlalchemy.select(User.university).where(student_only(), User.university.is_not(None)).distinct().order_by(User.university.asc())
     colleges = [row[0] for row in (await session.execute(stmt)).all() if row[0]]
     allowed = await get_user_allowed_colleges(current_user, session)
     if allowed is not None:
