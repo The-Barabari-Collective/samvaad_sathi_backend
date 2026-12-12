@@ -44,7 +44,7 @@ from src.models.schemas.job_profile import (
 )
 from src.services.file_processor import validate_file
 from src.services.skills_extractor import extract_skills_from_text
-from src.repository.crud.job_profile import JobProfileCRUDRepository
+from src.repository.crud.job_profile import JobProfileCRUDRepository, JobProfileInUseError
 from src.services.llm import generate_interview_questions_with_llm
 from src.services.syllabus_service import syllabus_service
 from src.api.dependencies.admin import is_admin_user
@@ -370,7 +370,13 @@ async def delete_job_profile(
     current_user=fastapi.Depends(get_current_creator_user),
     job_profile_repo: JobProfileCRUDRepository = fastapi.Depends(get_repository(repo_type=JobProfileCRUDRepository)),
 ) -> JobProfileDeleteResponse:
-    deleted = await job_profile_repo.delete(job_profile_id=job_profile_id)
+    try:
+        deleted = await job_profile_repo.delete(job_profile_id=job_profile_id)
+    except JobProfileInUseError as exc:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     if not deleted:
         raise fastapi.HTTPException(
             status_code=fastapi.status.HTTP_404_NOT_FOUND,

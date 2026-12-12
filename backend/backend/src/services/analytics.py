@@ -25,6 +25,7 @@ from src.models.db.job_profile import JobProfile
 # Why it was made: Decouples static role/domain category mappings from core analytics logic, keeping
 # this service file focused strictly on business logic as requested during PR review.
 from src.services.mappings import TRACK_TO_CATEGORY
+from src.services.people import student_only
 def _ensure_utc(dt: datetime.datetime | None) -> datetime.datetime:
     """Return dt as UTC-aware; if None, return datetime.min UTC."""
     if not dt:
@@ -529,7 +530,7 @@ class AnalyticsService:
         reports = await self._reports_by_interview([i.id for i in interviews])
         summaries = await self._summary_reports_by_interview([i.id for i in interviews])
 
-        users_stmt = sqlalchemy.select(User)
+        users_stmt = sqlalchemy.select(User).where(student_only())
         if college:
             users_stmt = users_stmt.where(User.university == college)
         elif allowed_colleges is not None:
@@ -635,7 +636,7 @@ class AnalyticsService:
         scoped_user_ids = {i.user_id for i in interviews}
         reports = await self._reports_by_interview(interview_ids)
         summaries = await self._summary_reports_by_interview(interview_ids)
-        users_stmt = sqlalchemy.select(User)
+        users_stmt = sqlalchemy.select(User).where(student_only())
         if college:
             users_stmt = users_stmt.where(User.university == college)
         elif allowed_colleges is not None:
@@ -1378,7 +1379,7 @@ class AnalyticsService:
         if user_ids is not None:
             candidate_user_ids = [uid for uid in user_ids if uid is not None]
         else:
-            users = list((await self._db.execute(sqlalchemy.select(User.id))).all())
+            users = list((await self._db.execute(sqlalchemy.select(User.id).where(student_only()))).all())
             candidate_user_ids = [int(r[0]) for r in users if r and r[0] is not None]
 
         if not candidate_user_ids:
@@ -1477,7 +1478,7 @@ class AnalyticsService:
         return result_map
 
     async def _user_university_map(self) -> dict[int, str | None]:
-        rows = list((await self._db.execute(sqlalchemy.select(User.id, User.university))).all())
+        rows = list((await self._db.execute(sqlalchemy.select(User.id, User.university).where(student_only()))).all())
         return {int(row[0]): row[1] for row in rows if row and row[0] is not None}
 
     async def _student_alerts_batched(
@@ -1683,7 +1684,7 @@ class AnalyticsService:
         }
 
     async def _global_improvement_percent(self) -> float:
-        users = list((await self._db.execute(sqlalchemy.select(User.id))).all())
+        users = list((await self._db.execute(sqlalchemy.select(User.id).where(student_only()))).all())
         improvements: list[float] = []
         for row in users:
             user_id = row[0]

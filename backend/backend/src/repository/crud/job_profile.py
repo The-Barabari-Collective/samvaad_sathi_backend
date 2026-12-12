@@ -29,6 +29,10 @@ def _difficulty_for_level(level: int) -> str:
         ) from None
 
 
+class JobProfileInUseError(Exception):
+    """Raised when a job profile cannot be deleted because other records reference it."""
+
+
 class JobProfileCRUDRepository(BaseCRUDRepository):
     # --- feature/roles-page-api methods ---
     async def get_summary(self) -> dict:
@@ -326,16 +330,58 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         await self.async_session.refresh(profile)
         return profile
 
+    async def _delete_blocking_reasons(self, job_profile_id: int) -> list[str]:
+        from src.models.db.assessment_assignment import AssessmentAssignment
+        from src.models.db.learning_plan import LearningPlanStep
+        from src.models.db.mock_assignment import MockAssignment
+
+        checks = (
+            (AssessmentAssignment, AssessmentAssignment.job_profile_id, "assessment assignments"),
+            (MockAssignment, MockAssignment.job_profile_id, "mock assignments"),
+            (LearningPlanStep, LearningPlanStep.job_profile_id, "learning plans"),
+            (JobProfile, JobProfile.parent_profile_id, "newer versions of this role"),
+        )
+        reasons: list[str] = []
+        for model, column, label in checks:
+            try:
+                stmt = sqlalchemy.select(model.id).where(column == job_profile_id).limit(1)
+                row = (await self.async_session.execute(stmt)).first()
+                if row is not None:
+                    reasons.append(label)
+            except Exception:
+                await self.async_session.rollback()
+        return reasons
+
     async def delete(self, *, job_profile_id: int) -> bool:
+        from sqlalchemy.exc import IntegrityError
+
         stmt = sqlalchemy.select(JobProfile).where(JobProfile.id == job_profile_id)
         query = await self.async_session.execute(statement=stmt)
         profile = query.scalar_one_or_none()
         if profile is None:
             return False
 
-        await self.async_session.delete(profile)
-        await self.async_session.commit()
+        reasons = await self._delete_blocking_reasons(job_profile_id)
+        if reasons:
+            raise JobProfileInUseError(self._format_in_use_message(reasons))
+
+        try:
+            await self.async_session.delete(profile)
+            await self.async_session.commit()
+        except IntegrityError as exc:
+            await self.async_session.rollback()
+            reasons = await self._delete_blocking_reasons(job_profile_id)
+            raise JobProfileInUseError(self._format_in_use_message(reasons)) from exc
         return True
+
+    @staticmethod
+    def _format_in_use_message(reasons: list[str]) -> str:
+        if reasons:
+            return (
+                f"Cannot delete this role because it is currently used by "
+                f"{', '.join(reasons)}. Remove those references first."
+            )
+        return "Cannot delete this role because it is still referenced by existing records."
 
     async def create_job_profile_questions(self, questions: list[dict]) -> list[JobProfileQuestion]:
         from src.models.db.job_profile_question import JobProfileQuestion
