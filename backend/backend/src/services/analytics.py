@@ -35,6 +35,29 @@ def _ensure_utc(dt: datetime.datetime | None) -> datetime.datetime:
     return dt
 
 
+def build_interview_domain_condition(domains: Sequence[str] | set[str]):
+    """Build SQLAlchemy WHERE condition matching interviews in any of the given domain keys.
+
+    Matches JobProfile.category when linked, or falls back to TRACK_TO_CATEGORY
+    mapping on Interview.track when job_profile_id or category is null.
+    Assumes JobProfile is outer-joined onto the query.
+    """
+    clean_domains = [d.strip().lower() for d in domains if d and d.strip()]
+    if not clean_domains:
+        return sqlalchemy.false()
+    mapped_tracks = [t for d in clean_domains for t in TRACK_TO_CATEGORY.get(d, [])]
+    cat_condition = sqlalchemy.func.lower(JobProfile.category).in_(clean_domains)
+    if mapped_tracks:
+        cat_condition = sqlalchemy.or_(
+            cat_condition,
+            sqlalchemy.and_(
+                sqlalchemy.or_(Interview.job_profile_id.is_(None), JobProfile.category.is_(None)),
+                sqlalchemy.func.trim(sqlalchemy.func.lower(Interview.track)).in_(mapped_tracks),
+            ),
+        )
+    return cat_condition
+
+
 class AnalyticsService:
     def __init__(self, db: SQLAlchemyAsyncSession) -> None:
         self._db = db
@@ -405,6 +428,7 @@ class AnalyticsService:
         college: str | None = None,
         category: str | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> list[dict[str, Any]]:
         # Change made: Added category parameter to get_role_segment_analytics and forwarded to _list_interviews_all.
         # Why it was made: Allows callers (like /roles/performance) to filter role segments by domain category.
@@ -416,6 +440,7 @@ class AnalyticsService:
             college=college,
             category=category,
             allowed_colleges=allowed_colleges,
+            allowed_domains=allowed_domains,
         )
         if not interviews:
             return []
@@ -475,6 +500,7 @@ class AnalyticsService:
         difficulty: str | None = None,
         college: str | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> list[dict[str, Any]]:
         interviews = await self._list_interviews_all(
             start_date=start_date,
@@ -483,6 +509,7 @@ class AnalyticsService:
             difficulty=difficulty,
             college=college,
             allowed_colleges=allowed_colleges,
+            allowed_domains=allowed_domains,
         )
         reports = await self._reports_by_interview([i.id for i in interviews])
         summaries = await self._summary_reports_by_interview([i.id for i in interviews])
@@ -539,6 +566,13 @@ class AnalyticsService:
         user_map = {u.id: u for u in users}
 
         grouped: dict[str, list[Interview]] = defaultdict(list)
+        for u in users:
+            if u.university:
+                grouped.setdefault(u.university, [])
+        if allowed_colleges is not None:
+            for c in allowed_colleges:
+                if c:
+                    grouped.setdefault(c, [])
         for interview in interviews:
             user = user_map.get(interview.user_id)
             key = (user.university if user and user.university else "unknown")
@@ -588,6 +622,7 @@ class AnalyticsService:
         difficulty: str | None = None,
         college: str | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         if allowed_colleges is not None and not allowed_colleges and not college:
             return {
@@ -631,6 +666,7 @@ class AnalyticsService:
             difficulty=difficulty,
             college=college,
             allowed_colleges=allowed_colleges,
+            allowed_domains=allowed_domains,
         )
         interview_ids = [i.id for i in interviews]
         scoped_user_ids = {i.user_id for i in interviews}
@@ -749,6 +785,7 @@ class AnalyticsService:
         difficulty: str | None = None,
         college: str | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         interviews = await self._list_interviews_all(
             start_date=start_date,
@@ -757,6 +794,7 @@ class AnalyticsService:
             difficulty=difficulty,
             college=college,
             allowed_colleges=allowed_colleges,
+            allowed_domains=allowed_domains,
         )
         reports = await self._reports_by_interview([i.id for i in interviews])
         summaries = await self._summary_reports_by_interview([i.id for i in interviews])
@@ -803,8 +841,11 @@ class AnalyticsService:
         start_date: datetime.date | None = None,
         end_date: datetime.date | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> list[dict[str, Any]]:
         if allowed_colleges is not None and not allowed_colleges:
+            return []
+        if allowed_domains is not None and not allowed_domains:
             return []
         # Using load_only prevents loading heavy fields (e.g. transcriptions) into RAM.
         # We process aggregation in python because the JSON-based scores have highly complex fallbacks 
@@ -822,6 +863,10 @@ class AnalyticsService:
         )
         if allowed_colleges is not None:
             stmt = stmt.join(User, User.id == Interview.user_id).where(User.university.in_(list(allowed_colleges)))
+        if allowed_domains is not None:
+            stmt = stmt.outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id).where(
+                build_interview_domain_condition(allowed_domains)
+            )
         if start_date:
             stmt = stmt.where(Interview.created_at >= datetime.datetime.combine(start_date, datetime.time.min, tzinfo=datetime.timezone.utc))
         if end_date:
@@ -864,11 +909,21 @@ class AnalyticsService:
             
         return results
 
-    async def get_role_filters(self) -> list[str]:
+    async def get_role_filters(
+        self,
+        *,
+        allowed_domains: Sequence[str] | set[str] | None = None,
+    ) -> list[str]:
         # The frontend filter should only display roles that have actual interview data.
         # This inherently covers both static roles (from legacy system) and dynamic 
         # job_profile roles, as long as a student has interviewed for them.
         stmt = sqlalchemy.select(Interview.track).where(Interview.track.is_not(None)).distinct()
+        if allowed_domains is not None:
+            if not allowed_domains:
+                return []
+            stmt = stmt.outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id).where(
+                build_interview_domain_condition(allowed_domains)
+            )
         roles = list((await self._db.execute(stmt)).scalars().all())
         
         return sorted([r for r in roles if r])
@@ -880,6 +935,7 @@ class AnalyticsService:
         start_date: datetime.date | None = None,
         end_date: datetime.date | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         if allowed_colleges is not None and not allowed_colleges:
             return {
@@ -925,10 +981,14 @@ class AnalyticsService:
                 end_date=end_date,
                 now=now,
                 allowed_colleges=allowed_colleges,
+                allowed_domains=allowed_domains,
             )
         )
 
-        interviews_all = await self._list_interviews_all(allowed_colleges=allowed_colleges)
+        interviews_all = await self._list_interviews_all(
+            allowed_colleges=allowed_colleges,
+            allowed_domains=allowed_domains,
+        )
         reports_all = await self._reports_by_interview([i.id for i in interviews_all])
         summaries_all = await self._summary_reports_by_interview([i.id for i in interviews_all])
         user_university_map = await self._user_university_map()
@@ -987,13 +1047,14 @@ class AnalyticsService:
         end_date: datetime.date | None,
         now: datetime.datetime,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Surface durable answers whose AI processing needs attention.
 
         Only aggregate operational metadata is returned. Student answer text,
         audio URLs, and provider error details must not leak into analytics.
         """
-        if allowed_colleges is not None and not allowed_colleges:
+        if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
             return []
         stalled_before = now - datetime.timedelta(minutes=10)
         last_update = sqlalchemy.func.coalesce(
@@ -1023,6 +1084,10 @@ class AnalyticsService:
         )
         if allowed_colleges is not None:
             stmt = stmt.join(User, User.id == Interview.user_id).where(User.university.in_(list(allowed_colleges)))
+        if allowed_domains is not None:
+            stmt = stmt.outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id).where(
+                build_interview_domain_condition(allowed_domains)
+            )
         if user_id is not None:
             stmt = stmt.where(Interview.user_id == user_id)
         if start_date is not None:
@@ -1100,6 +1165,7 @@ class AnalyticsService:
         college: str | None = None,
         category: str | None = None,
         allowed_colleges: Sequence[str] | set[str] | None = None,
+        allowed_domains: Sequence[str] | set[str] | None = None,
     ) -> list[Interview]:
         stmt = sqlalchemy.select(Interview)
         if college:
@@ -1121,22 +1187,20 @@ class AnalyticsService:
         # Change made: Added category filtering using JobProfile.category with fallback to TRACK_TO_CATEGORY.
         # Why it was made: Filters interviews by career domain (IT, Design, Sales, Marketing, HR, Data, Operations).
         # Links to JobProfile where available, and falls back to track name mapping when job_profile_id is null.
+        joined_job_profile = False
+        if allowed_domains is not None:
+            if not allowed_domains:
+                return []
+            stmt = stmt.join(JobProfile, Interview.job_profile_id == JobProfile.id, isouter=True).where(
+                build_interview_domain_condition(allowed_domains)
+            )
+            joined_job_profile = True
         if category and category.strip():
             clean_category = category.strip().lower()
-            mapped_tracks = TRACK_TO_CATEGORY.get(clean_category, [])
-            cat_condition = sqlalchemy.func.lower(JobProfile.category) == clean_category
-            if mapped_tracks:
-                cat_condition = sqlalchemy.or_(
-                    cat_condition,
-                    sqlalchemy.and_(
-                        sqlalchemy.or_(Interview.job_profile_id.is_(None), JobProfile.category.is_(None)),
-                        # Change: Added trim() to handle dirty legacy data (e.g. trailing spaces in track names).
-                        sqlalchemy.func.trim(sqlalchemy.func.lower(Interview.track)).in_(mapped_tracks),
-                    ),
-                )
-            # Deduplication is handled by the blanket .distinct() below (line 838) to prevent
-            # interview row duplication if legacy data contains multiple job profile records.
-            stmt = stmt.join(JobProfile, Interview.job_profile_id == JobProfile.id, isouter=True).where(cat_condition)
+            cat_condition = build_interview_domain_condition([clean_category])
+            if not joined_job_profile:
+                stmt = stmt.join(JobProfile, Interview.job_profile_id == JobProfile.id, isouter=True)
+            stmt = stmt.where(cat_condition)
         if start_date is not None:
             stmt = stmt.where(Interview.created_at >= datetime.datetime.combine(start_date, datetime.time.min, tzinfo=datetime.timezone.utc))
         if end_date is not None:

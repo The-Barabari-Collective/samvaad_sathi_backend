@@ -16,12 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession as SQLAlchemyAsyncSession
 from src.api.dependencies.admin import (
     get_current_admin_user,
     get_user_allowed_colleges,
+    get_user_allowed_domains,
     verify_college_access,
 )
 from src.api.dependencies.auth import get_current_user
 from src.api.dependencies.session import get_async_session
 from src.models.db.interview import Interview
 from src.models.db.interview_question import InterviewQuestion
+from src.models.db.job_profile import JobProfile
 from src.models.db.summary_report import SummaryReport
 from src.models.db.question_attempt import QuestionAttempt
 from src.models.db.report import Report
@@ -143,6 +145,7 @@ def _apply_interview_filters(
     difficulty: str | None,
     college: str | None,
     allowed_colleges: set[str] | list[str] | None = None,
+    allowed_domains: set[str] | list[str] | None = None,
 ) -> sqlalchemy.sql.Select:
     filtered_stmt = stmt
     has_user = any(
@@ -157,6 +160,13 @@ def _apply_interview_filters(
         if not has_user:
             filtered_stmt = filtered_stmt.join(User, User.id == Interview.user_id)
         filtered_stmt = filtered_stmt.where(User.university.in_(list(allowed_colleges)))
+
+    if allowed_domains is not None:
+        from src.services.analytics import build_interview_domain_condition
+
+        filtered_stmt = filtered_stmt.outerjoin(
+            JobProfile, Interview.job_profile_id == JobProfile.id
+        ).where(build_interview_domain_condition(allowed_domains))
 
     if role:
         clean_role = re.sub(r'[^a-z0-9]', '', role.lower())
@@ -285,13 +295,20 @@ async def verify_interview_access(
     """Verify that user is authorized to access interview_id's data.
     - Super Admins, Global Admins, Creators, and Team Members have unrestricted access.
     - Junior Facilitators can only access interviews belonging to students from their assigned colleges.
+    - Domain-scoped facilitators can only access interviews belonging to their assigned domains.
     """
     allowed_colleges = await get_user_allowed_colleges(user, session)
-    stmt = sqlalchemy.select(Interview, User.university).join(User, Interview.user_id == User.id).where(Interview.id == interview_id)
+    allowed_domains = await get_user_allowed_domains(user, session)
+    stmt = (
+        sqlalchemy.select(Interview, User.university, JobProfile.category)
+        .join(User, Interview.user_id == User.id)
+        .outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id)
+        .where(Interview.id == interview_id)
+    )
     res = (await session.execute(stmt)).first()
     if res is None:
         raise fastapi.HTTPException(status_code=fastapi.status.HTTP_404_NOT_FOUND, detail="Interview not found")
-    interview, univ = res[0], res[1]
+    interview, univ, profile_cat = res[0], res[1], res[2]
     if allowed_colleges is not None:
         student_univ = (univ or "").strip().lower()
         allowed_lower = {c.lower() for c in allowed_colleges}
@@ -299,6 +316,21 @@ async def verify_interview_access(
             raise fastapi.HTTPException(
                 status_code=fastapi.status.HTTP_403_FORBIDDEN,
                 detail="Access denied. You do not have permission to view data for this interview.",
+            )
+    if allowed_domains is not None:
+        from src.services.mappings import TRACK_TO_CATEGORY
+
+        allowed_dom_lower = {d.strip().lower() for d in allowed_domains if d and d.strip()}
+        cat_match = bool(profile_cat and profile_cat.strip().lower() in allowed_dom_lower)
+        track_lower = (interview.track or "").strip().lower()
+        track_match = (
+            (interview.job_profile_id is None or profile_cat is None)
+            and any(track_lower in TRACK_TO_CATEGORY.get(d, []) for d in allowed_dom_lower)
+        )
+        if not (cat_match or track_match):
+            raise fastapi.HTTPException(
+                status_code=fastapi.status.HTTP_403_FORBIDDEN,
+                detail="Access denied. You do not have permission to view data for this interview's domain.",
             )
     return interview
 
@@ -321,6 +353,7 @@ async def get_dashboard_overview(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
     elif allowed_colleges is not None and len(allowed_colleges) == 1:
@@ -334,6 +367,7 @@ async def get_dashboard_overview(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
 
     interviews_count_stmt = _apply_interview_filters(
@@ -344,6 +378,7 @@ async def get_dashboard_overview(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     total_interviews = int((await session.execute(interviews_count_stmt)).scalar() or 0)
     completed_interviews_stmt = _apply_interview_filters(
@@ -354,6 +389,7 @@ async def get_dashboard_overview(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     completed_interviews = int((await session.execute(completed_interviews_stmt)).scalar() or 0)
 
@@ -401,6 +437,7 @@ async def get_dashboard_interviews_per_day(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
     stmt = _apply_interview_filters(
@@ -413,6 +450,7 @@ async def get_dashboard_interviews_per_day(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     ).order_by(sqlalchemy.func.date(Interview.created_at).asc())
     rows = list((await session.execute(stmt)).all())
     points = [TimeSeriesPoint(label=row[0], value=int(row[1])) for row in rows if row[0] is not None]
@@ -503,6 +541,7 @@ async def get_dashboard_top_roles(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ) -> DashboardTopListResponse:
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
     elif allowed_colleges is not None and len(allowed_colleges) == 1:
@@ -516,6 +555,7 @@ async def get_dashboard_top_roles(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     
     normalized_items = _zero_fill_metric_nulls(items[:limit])
@@ -664,6 +704,7 @@ async def get_dashboard_score_distribution(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
     elif allowed_colleges is not None and len(allowed_colleges) == 1:
@@ -677,6 +718,7 @@ async def get_dashboard_score_distribution(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     
     metric_map = {
@@ -704,6 +746,7 @@ async def get_roles_performance_summary_endpoint(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if allowed_colleges is not None and not allowed_colleges:
         return RolePerformanceSummaryResponse(roles=[])
     if start_date is None and end_date is None:
@@ -712,7 +755,10 @@ async def get_roles_performance_summary_endpoint(
         
     service = AnalyticsService(session)
     results = await service.get_roles_performance_summary(
-        start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     return RolePerformanceSummaryResponse(roles=results)
 
@@ -731,6 +777,7 @@ async def get_dashboard_recent_interviews(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if allowed_colleges is not None and not allowed_colleges:
         limit_val = limit if isinstance(limit, int) else int(getattr(limit, "default", 10))
         return TablePageResponse(table_type="recent_interviews", items=[], page=1, limit=limit_val, total=0)
@@ -743,6 +790,12 @@ async def get_dashboard_recent_interviews(
     )
     if allowed_colleges is not None:
         stmt = stmt.where(User.university.in_(list(allowed_colleges)))
+    if allowed_domains is not None:
+        from src.services.analytics import build_interview_domain_condition
+
+        stmt = stmt.outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id).where(
+            build_interview_domain_condition(allowed_domains)
+        )
     stmt = stmt.order_by(Interview.created_at.desc()).limit(limit)
     rows = list((await session.execute(stmt)).all())
     
@@ -1056,11 +1109,12 @@ async def get_student_college_filters(
 
 @router.get("/roles/filters", response_model=RolesFilterResponse, status_code=200, summary="List available role filters", description="Reasoning: ensures UI uses both static and dynamic role filter options. Output: distinct role list.")
 async def get_analytics_role_filters(
-    _current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     service = AnalyticsService(session)
-    roles = await service.get_role_filters()
+    roles = await service.get_role_filters(allowed_domains=allowed_domains)
     return RolesFilterResponse(roles=roles)
 
 
@@ -1487,7 +1541,8 @@ async def get_interviews_summary(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return InterviewsSummaryResponse(kpis=[
             KpiCard(key="total_interviews", label="Total Interviews", value=0),
             KpiCard(key="average_score", label="Average Score", value=0.0),
@@ -1505,6 +1560,7 @@ async def get_interviews_summary(
         difficulty=None,
         college=None,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     total_interviews = (await session.execute(total_stmt)).scalar() or 0
 
@@ -1516,6 +1572,7 @@ async def get_interviews_summary(
         difficulty=None,
         college=None,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     completed_interviews = (await session.execute(completed_stmt)).scalar() or 0
 
@@ -1527,6 +1584,7 @@ async def get_interviews_summary(
         difficulty=None,
         college=None,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     average_duration = (await session.execute(duration_stmt)).scalar_one_or_none()
 
@@ -1538,6 +1596,7 @@ async def get_interviews_summary(
         difficulty=None,
         college=None,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     popular_role = (
         await session.execute(
@@ -1616,6 +1675,7 @@ async def get_interviews_table(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if college:
         await verify_college_access(current_user, college, session)
 
@@ -1632,6 +1692,7 @@ async def get_interviews_table(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     ))
     total = (await session.execute(sqlalchemy.select(sqlalchemy.func.count()).select_from(base_stmt.subquery()))).scalar() or 0
 
@@ -1647,6 +1708,7 @@ async def get_interviews_table(
         difficulty=difficulty.value if difficulty else None,
         college=college,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )).order_by(Interview.created_at.desc()).offset(offset).limit(limit)
 
     rows = list((await session.execute(rows_stmt)).all())
@@ -2181,7 +2243,8 @@ async def get_roles_summary(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return DashboardOverviewResponse(kpis=[
             KpiCard(key="total_roles", label="Total Roles", value=0),
             KpiCard(key="most_popular_role", label="Most Popular Role", value=None),
@@ -2191,7 +2254,10 @@ async def get_roles_summary(
             KpiCard(key="overall_completion_rate", label="Overall Completion Rate", value=0.0, unit="percent"),
         ])
     service = AnalyticsService(session)
-    items = await service.get_role_segment_analytics(allowed_colleges=allowed_colleges)
+    items = await service.get_role_segment_analytics(
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     total_roles = len(items)
     all_interviews = sum(int(item.get("interviews", 0)) for item in items)
     completion_rates = [100.0 - float(item.get("drop_off_rate", 0.0)) for item in items]
@@ -2232,7 +2298,8 @@ async def get_roles_performance(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return TablePageResponse(table_type="role_performance", items=[], page=1, limit=1, total=0)
     service = AnalyticsService(session)
     items = await service.get_role_segment_analytics(
@@ -2241,6 +2308,7 @@ async def get_roles_performance(
         difficulty=difficulty.value if difficulty else None,
         category=category.value if category else None,
         allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
     )
     normalized_items = _zero_fill_metric_nulls(items)
     
@@ -2262,10 +2330,16 @@ async def get_roles_weak_skills(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return HeatmapResponse(chart_type="heatmap", items=[])
     service = AnalyticsService(session)
-    items = await service.get_role_segment_analytics(start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges)
+    items = await service.get_role_segment_analytics(
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     cells: list[HeatmapCell] = []
     for role_item in items:
         role_name = role_item.get("role") or "unknown"
@@ -2281,10 +2355,15 @@ async def get_role_detail(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return DashboardTopListResponse(table_type="role_detail", items=[])
     service = AnalyticsService(session)
-    items = await service.get_role_segment_analytics(role=role_id, allowed_colleges=allowed_colleges)
+    items = await service.get_role_segment_analytics(
+        role=role_id,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     return DashboardTopListResponse(table_type="role_detail", items=_zero_fill_metric_nulls(items))
 
 
@@ -2297,11 +2376,18 @@ async def get_difficulty_metrics(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return TablePageResponse(table_type="difficulty_metrics", items=[], page=1, limit=1, total=0)
     service = AnalyticsService(session)
     clean_role = role.strip() if role and role.strip() else None
-    items = await service.get_difficulty_segment_analytics(start_date=start_date, end_date=end_date, role=clean_role, allowed_colleges=allowed_colleges)
+    items = await service.get_difficulty_segment_analytics(
+        start_date=start_date,
+        end_date=end_date,
+        role=clean_role,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     items = _sort_difficulty_items(items)
     normalized_items = _zero_fill_metric_nulls(items)
     return TablePageResponse(table_type="difficulty_metrics", items=normalized_items, page=1, limit=len(items) or 1, total=len(items))

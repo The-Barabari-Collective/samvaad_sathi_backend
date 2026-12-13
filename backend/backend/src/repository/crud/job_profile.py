@@ -1,5 +1,5 @@
 from src.models.db import JobProfileQuestion
-from typing import List, Optional
+from typing import List, Optional, Sequence
 import sqlalchemy
 from sqlalchemy import select, func
 from src.models.db.job_profile import JobProfile, JobProfileStatus
@@ -33,22 +33,44 @@ class JobProfileInUseError(Exception):
     """Raised when a job profile cannot be deleted because other records reference it."""
 
 
+def _apply_domain_scope(stmt, allowed_domains: Optional[Sequence[str] | set[str]]):
+    if allowed_domains is None:
+        return stmt
+    clean = [d.strip().lower() for d in allowed_domains if d and d.strip()]
+    if not clean:
+        return stmt.where(sqlalchemy.false())
+    return stmt.where(func.lower(JobProfile.category).in_(clean))
+
+
 class JobProfileCRUDRepository(BaseCRUDRepository):
     # --- feature/roles-page-api methods ---
-    async def get_summary(self) -> dict:
+    async def get_summary(
+        self,
+        *,
+        allowed_domains: Optional[Sequence[str] | set[str]] = None,
+    ) -> dict:
         """
         Returns a summary count of job profiles based on their status in the database.
         """
-        total_stmt = select(func.count()).select_from(JobProfile)
+        total_stmt = _apply_domain_scope(select(func.count()).select_from(JobProfile), allowed_domains)
         total_count = (await self.async_session.execute(total_stmt)).scalar() or 0
         
-        pending_stmt = select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.UNDER_REVIEW)
+        pending_stmt = _apply_domain_scope(
+            select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.UNDER_REVIEW),
+            allowed_domains,
+        )
         pending_count = (await self.async_session.execute(pending_stmt)).scalar() or 0
 
-        approved_stmt = select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.PUBLISHED)
+        approved_stmt = _apply_domain_scope(
+            select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.PUBLISHED),
+            allowed_domains,
+        )
         approved_count = (await self.async_session.execute(approved_stmt)).scalar() or 0
 
-        rejected_stmt = select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.CHANGES_REQUESTED)
+        rejected_stmt = _apply_domain_scope(
+            select(func.count()).select_from(JobProfile).where(JobProfile.status == JobProfileStatus.CHANGES_REQUESTED),
+            allowed_domains,
+        )
         rejected_count = (await self.async_session.execute(rejected_stmt)).scalar() or 0
 
         return {
@@ -62,6 +84,7 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         self,
         *,
         category: Optional[str] = None,
+        allowed_domains: Optional[Sequence[str] | set[str]] = None,
         limit: Optional[int] = None,
         offset: int = 0,
         is_admin: bool = False,
@@ -76,8 +99,9 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
             query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
         if status is not None and not hasattr(status, "default"):
             query = query.where(JobProfile.status == status)
-        if category:
-            query = query.where(JobProfile.category == category)
+        query = _apply_domain_scope(query, allowed_domains)
+        if category and category.strip().lower() != "all":
+            query = query.where(func.lower(JobProfile.category) == category.strip().lower())
         if interview_mode:
             query = query.where(JobProfile.interview_mode == interview_mode)
         if search and not hasattr(search, "default") and search.strip():
@@ -93,6 +117,7 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         self,
         *,
         category: Optional[str] = None,
+        allowed_domains: Optional[Sequence[str] | set[str]] = None,
         is_admin: bool = False,
         interview_mode: Optional[str] = None,
         search: Optional[str] = None,
@@ -103,8 +128,9 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
             query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
         if status is not None and not hasattr(status, "default"):
             query = query.where(JobProfile.status == status)
-        if category:
-            query = query.where(JobProfile.category == category)
+        query = _apply_domain_scope(query, allowed_domains)
+        if category and category.strip().lower() != "all":
+            query = query.where(func.lower(JobProfile.category) == category.strip().lower())
         if interview_mode:
             query = query.where(JobProfile.interview_mode == interview_mode)
         if search and not hasattr(search, "default") and search.strip():
@@ -115,6 +141,7 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         self,
         *,
         category: Optional[str] = None,
+        allowed_domains: Optional[Sequence[str] | set[str]] = None,
         is_admin: bool = False,
         interview_mode: Optional[str] = None,
         search: Optional[str] = None,
@@ -122,8 +149,9 @@ class JobProfileCRUDRepository(BaseCRUDRepository):
         query = select(JobProfile.status, func.count(JobProfile.id)).group_by(JobProfile.status)
         if not is_admin:
             query = query.where(JobProfile.status == JobProfileStatus.PUBLISHED)
-        if category:
-            query = query.where(JobProfile.category == category)
+        query = _apply_domain_scope(query, allowed_domains)
+        if category and category.strip().lower() != "all":
+            query = query.where(func.lower(JobProfile.category) == category.strip().lower())
         if interview_mode:
             query = query.where(JobProfile.interview_mode == interview_mode)
         if search and not hasattr(search, "default") and search.strip():

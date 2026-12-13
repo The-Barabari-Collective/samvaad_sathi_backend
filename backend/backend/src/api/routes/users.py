@@ -128,6 +128,7 @@ def _extract_primary_membership_and_claims(user: User, memberships: list) -> dic
     perms = calculate_user_permissions(user, memberships)
     access_role = getattr(member, "access_role", None) if member else None
     colleges = perms["colleges"]
+    allowed_domains = perms.get("domains")
     domain = getattr(member, "domain", None) if member else None
     purposes = getattr(member, "purposes", None) if member and isinstance(getattr(member, "purposes", None), list) else None
     is_admin_flag = is_admin_user(user)
@@ -178,6 +179,7 @@ def _extract_primary_membership_and_claims(user: User, memberships: list) -> dic
         "access_role": display_access_role,
         "role": display_role,
         "colleges": colleges,
+        "allowed_domains": allowed_domains,
         "domain": domain,
         "purposes": purposes,
         "is_admin": is_admin_flag,
@@ -234,6 +236,12 @@ async def login_user(
     memberships = await get_user_active_memberships(user.id, session)
     claims_data = _extract_primary_membership_and_claims(user, memberships)
 
+    if payload.portal == "admin" and not (claims_data["is_admin"] or claims_data["is_super_admin"]):
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_403_FORBIDDEN,
+            detail="You are not an admin. Please sign in through the Team Member Portal.",
+        )
+
     token = jwt_generator.generate_access_token_for_user(
         user=user,
         extra_claims=claims_data["extra_claims"],
@@ -255,6 +263,7 @@ async def login_user(
             role=claims_data["role"],
             is_team_lead=claims_data["is_team_lead"],
             colleges=claims_data["colleges"],
+            allowed_domains=claims_data.get("allowed_domains"),
             domain=claims_data["domain"],
             purposes=claims_data["purposes"],
             can_create_roles=claims_data["can_create_roles"],
@@ -390,6 +399,7 @@ async def build_user_profile(current_user, summary_repo, session):
             role=claims_data["role"],
             is_team_lead=claims_data["is_team_lead"],
             colleges=claims_data["colleges"],
+            allowed_domains=claims_data.get("allowed_domains"),
             domain=claims_data["domain"],
             purposes=claims_data["purposes"],
             can_create_roles=claims_data["can_create_roles"],
