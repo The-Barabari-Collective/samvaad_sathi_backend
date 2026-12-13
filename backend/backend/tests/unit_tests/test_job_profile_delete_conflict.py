@@ -53,6 +53,8 @@ async def test_repo_delete_rolls_back_and_raises_on_integrity_error(monkeypatch)
 @pytest.mark.asyncio
 async def test_delete_job_profile_returns_409_on_in_use_error():
     repo = MagicMock()
+    repo.async_session = None
+    repo.get_by_id = AsyncMock(return_value=SimpleNamespace(id=50, category="it"))
     repo.delete = AsyncMock(
         side_effect=JobProfileInUseError(
             "Cannot delete this role because it is currently used by assessment assignments. Remove those references first."
