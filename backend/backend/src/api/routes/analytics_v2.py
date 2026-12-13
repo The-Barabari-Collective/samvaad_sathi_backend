@@ -865,11 +865,17 @@ async def get_dashboard_attention_required(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ) -> TablePageResponse:
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         limit_val = limit if isinstance(limit, int) else int(getattr(limit, "default", 20))
         return TablePageResponse(table_type="attention_required", items=[], page=1, limit=limit_val, total=0)
     service = AnalyticsService(session)
-    alerts = await service.get_alerts(start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges)
+    alerts = await service.get_alerts(
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     items: list[dict[str, Any]] = []
     for alert in alerts.get("student_alerts", []):
         items.append({"entity_type": "student", "severity": "medium", **alert})
@@ -1752,6 +1758,7 @@ async def global_search(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
+    allowed_domains = await get_user_allowed_domains(current_user, session)
     if allowed_colleges is not None and not allowed_colleges:
         return GlobalSearchResponse(students=[], colleges=[], interviews=[])
 
@@ -1782,6 +1789,12 @@ async def global_search(
     )
     if allowed_colleges is not None:
         interviews_stmt = interviews_stmt.where(User.university.in_(list(allowed_colleges)))
+    if allowed_domains is not None:
+        from src.services.analytics import build_interview_domain_condition
+
+        interviews_stmt = interviews_stmt.outerjoin(
+            JobProfile, Interview.job_profile_id == JobProfile.id
+        ).where(build_interview_domain_condition(allowed_domains))
     interviews_stmt = interviews_stmt.order_by(Interview.created_at.desc()).limit(limit_per_bucket)
     interviews_rows = list((await session.execute(interviews_stmt)).all())
 
@@ -2464,10 +2477,16 @@ async def get_dropoff_funnel(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return FunnelResponse(chart_type="funnel", stages=[])
     service = AnalyticsService(session)
-    system = await service.get_system_analytics(start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges)
+    system = await service.get_system_analytics(
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     funnel = system.get("funnel", {})
     sequence = ["sign_up", "select_role", "start_interview", "complete_interview", "view_report", "do_practice"]
     previous_count: int | None = None
@@ -2496,12 +2515,18 @@ async def get_predictive_alerts(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         page_val = page if isinstance(page, int) else int(getattr(page, "default", 1))
         limit_val = limit if isinstance(limit, int) else int(getattr(limit, "default", 20))
         return TablePageResponse(table_type="predictive_alerts", items=[], page=page_val, limit=limit_val, total=0)
     service = AnalyticsService(session)
-    alerts = await service.get_alerts(start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges)
+    alerts = await service.get_alerts(
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     predicted_items: list[dict[str, Any]] = []
     for alert in alerts.get("student_alerts", []):
         predicted_items.append(
@@ -2543,10 +2568,16 @@ async def get_benchmarking(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return TablePageResponse(table_type="benchmarking", items=[], page=1, limit=1, total=0)
     service = AnalyticsService(session)
-    role_items = await service.get_role_segment_analytics(start_date=start_date, end_date=end_date, allowed_colleges=allowed_colleges)
+    role_items = await service.get_role_segment_analytics(
+        start_date=start_date,
+        end_date=end_date,
+        allowed_colleges=allowed_colleges,
+        allowed_domains=allowed_domains,
+    )
     
     total_completed = sum(item.get("completed_interviews", 0) for item in role_items)
     if total_completed > 0:
@@ -2597,13 +2628,20 @@ async def get_forecasting(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     allowed_colleges = await get_user_allowed_colleges(current_user, session)
-    if allowed_colleges is not None and not allowed_colleges:
+    allowed_domains = await get_user_allowed_domains(current_user, session)
+    if (allowed_colleges is not None and not allowed_colleges) or (allowed_domains is not None and not allowed_domains):
         return ForecastResponse(chart_type="line", points=[])
     stmt = (
         sqlalchemy.select(sqlalchemy.func.date(Interview.created_at), sqlalchemy.func.count(Interview.id))
     )
     if allowed_colleges is not None:
         stmt = stmt.join(User, User.id == Interview.user_id).where(User.university.in_(list(allowed_colleges)))
+    if allowed_domains is not None:
+        from src.services.analytics import build_interview_domain_condition
+
+        stmt = stmt.outerjoin(JobProfile, Interview.job_profile_id == JobProfile.id).where(
+            build_interview_domain_condition(allowed_domains)
+        )
     stmt = (
         stmt.group_by(sqlalchemy.func.date(Interview.created_at))
         .order_by(sqlalchemy.func.date(Interview.created_at).asc())

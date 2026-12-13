@@ -92,7 +92,7 @@ async def add_practice_question(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    await _practice_template(job_profile_repo, profile_id, editable=True)
+    await _practice_template(job_profile_repo, profile_id, editable=True, current_user=current_user)
     questions = await job_profile_repo.get_job_profile_questions(
         job_profile_id=profile_id
     )
@@ -228,7 +228,7 @@ async def delete_practice_question(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    await _practice_template(job_profile_repo, profile_id, editable=True)
+    await _practice_template(job_profile_repo, profile_id, editable=True, current_user=current_user)
     question = await job_profile_repo.get_question_by_id(question_id=question_id)
     if question is None or question.job_profile_id != profile_id:
         raise fastapi.HTTPException(404, "Practice question not found")
