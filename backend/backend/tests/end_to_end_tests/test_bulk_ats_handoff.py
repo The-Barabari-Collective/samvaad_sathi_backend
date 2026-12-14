@@ -251,7 +251,7 @@ async def test_restricted_staff_sees_only_assigned_course_batch_in_handoff(ctx, 
     res = await c.get(f"{P}?card=toshare", headers=H("prog"))
     assert res.status_code == 200
     data = res.json()
-    returned_names = {item["candidateName"] for item in data["items"]}
+    returned_names = {item["name"] for item in data["items"]}
     assert returned_names == {"aman", "sara"}
     assert "Vikram" not in returned_names
     assert all(r["id"] != other_batch.id for r in data["runs"])
