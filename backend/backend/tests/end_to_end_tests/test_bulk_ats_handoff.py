@@ -209,3 +209,53 @@ async def test_share_with_target_team_and_metadata(ctx):
         assert sender_note.notification_metadata["notes"] == "Shortlisted candidates with strong skills."
         assert sender_note.notification_metadata["candidate_ids"] == [a]
         assert sender_note.notification_metadata["target_queue"] == "Placement Team"
+
+
+async def test_restricted_staff_sees_only_assigned_course_batch_in_handoff(ctx, monkeypatch):
+    c, users, ids, factory, _ = ctx
+    async with factory() as s:
+        # Tag the existing batch (aman/sara) with course_id="1", cohort_id=10
+        existing_cand = await s.get(BulkATSCandidate, ids["aman"])
+        existing_batch = await s.get(BulkATSBatch, existing_cand.batch_id)
+        existing_batch.course_id = "1"
+        existing_batch.cohort_id = 10
+
+        # Create a second batch outside the restricted user's scope
+        other_batch = BulkATSBatch(
+            name="Other run",
+            role_name="Data",
+            created_by=users["admin"],
+            course_id="2",
+            cohort_id=20,
+        )
+        s.add(other_batch)
+        await s.flush()
+        other_cand = BulkATSCandidate(
+            batch_id=other_batch.id,
+            candidate_name="Vikram",
+            email_or_candidate_id="vikram@x.t",
+            final_score=85,
+            score_band="Good",
+            status="completed",
+            reviewer_decision="shortlist",
+        )
+        s.add(other_cand)
+
+        # Restrict `prog` user to course_id="1", cohort_id=10
+        prog_user = await s.get(User, users["prog"])
+        prog_user.bulk_ats_course_ids = ["1"]
+        prog_user.bulk_ats_cohort_ids = [10]
+        await s.commit()
+        other_cand_id = other_cand.id
+
+    res = await c.get(f"{P}?card=toshare", headers=H("prog"))
+    assert res.status_code == 200
+    data = res.json()
+    returned_names = {item["candidateName"] for item in data["items"]}
+    assert returned_names == {"aman", "sara"}
+    assert "Vikram" not in returned_names
+    assert all(r["id"] != other_batch.id for r in data["runs"])
+
+    # Accessing the out-of-scope candidate detail returns 403 Forbidden
+    forbidden = await c.get(f"{P}/{other_cand_id}", headers=H("prog"))
+    assert forbidden.status_code == 403

@@ -334,15 +334,32 @@ class UserCRUDRepository(BaseCRUDRepository):
     # this directly (no auth-service bridge needed, unlike is_admin's
     # SamvaadAdminsTab path), gated by get_current_admin_user.
     # ------------------------------------------------------------------
-    async def set_bulk_ats_role(self, *, email: str, role: str | None) -> User:
+    async def set_bulk_ats_role(
+        self,
+        *,
+        email: str,
+        role: str | None,
+        course_ids: list[str] | None = None,
+        cohort_ids: list[int] | None = None,
+    ) -> User:
         user = await self.get_user_by_email(email=email)
         user.role = role
+        if role is None:
+            user.bulk_ats_course_ids = None
+            user.bulk_ats_cohort_ids = None
+        else:
+            if course_ids is not None:
+                user.bulk_ats_course_ids = course_ids or None
+            if cohort_ids is not None:
+                user.bulk_ats_cohort_ids = cohort_ids or None
         await self.async_session.commit()
         await self.async_session.refresh(user)
         return user
 
     async def list_bulk_ats_staff(self) -> list[User]:
-        stmt = sqlalchemy.select(User).where(User.role.in_(["recruiter", "placement_staff"]))
+        stmt = sqlalchemy.select(User).where(
+            User.role.in_(["recruiter", "placement_staff", "program_staff"])
+        )
         query = await self.async_session.execute(statement=stmt)
         return list(query.scalars().all())
 

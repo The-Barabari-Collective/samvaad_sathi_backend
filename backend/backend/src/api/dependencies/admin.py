@@ -797,6 +797,8 @@ _BULK_ATS_ROLES = {
     "placement staff",
     "partnership staff",
     "placement_staff",
+    "program staff",
+    "program_staff",
     "admin",
     "super admin",
     "super_admin",
@@ -831,7 +833,7 @@ async def get_current_bulk_ats_user(
     """
     if is_admin_user(current_user):
         return current_user
-    if session is None and is_bulk_ats_user(current_user):
+    if is_bulk_ats_user(current_user):
         return current_user
 
     if session is not None:
@@ -890,7 +892,7 @@ async def get_current_placement_handoff_user(
     """Require an authenticated Placement Lead, Placement Creator, Recruiter, Placement Staff, or Administrator."""
     if is_admin_user(current_user):
         return current_user
-    if session is None and is_bulk_ats_user(current_user):
+    if is_bulk_ats_user(current_user):
         return current_user
 
     role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))

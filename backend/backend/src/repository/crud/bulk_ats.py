@@ -59,6 +59,10 @@ class BulkATSCRUDRepository:
         rubric_snapshot: dict | None = None,
         creator_name: str | None = None,
         creator_email: str | None = None,
+        course_id: str | None = None,
+        cohort_id: int | None = None,
+        course_name: str | None = None,
+        cohort_name: str | None = None,
     ) -> BulkATSBatch:
         batch = BulkATSBatch(
             name=name,
@@ -76,6 +80,10 @@ class BulkATSCRUDRepository:
             created_by=created_by,
             creator_name=creator_name,
             creator_email=creator_email,
+            course_id=course_id,
+            cohort_id=cohort_id,
+            course_name=course_name,
+            cohort_name=cohort_name,
         )
         self.session.add(batch)
         await self.session.commit()
@@ -138,6 +146,10 @@ class BulkATSCRUDRepository:
         *,
         created_by: int | None = None,
         visible_to: int | None = None,
+        course_id: str | None = None,
+        cohort_id: int | None = None,
+        allowed_course_ids: list[str] | None = None,
+        allowed_cohort_ids: list[int] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[BulkATSBatch]:
@@ -149,6 +161,14 @@ class BulkATSCRUDRepository:
         )
         if created_by is not None:
             query = query.where(BulkATSBatch.created_by == created_by)
+        if course_id is not None:
+            query = query.where(BulkATSBatch.course_id == course_id)
+        if cohort_id is not None:
+            query = query.where(BulkATSBatch.cohort_id == cohort_id)
+        if allowed_cohort_ids:
+            query = query.where(BulkATSBatch.cohort_id.in_(allowed_cohort_ids))
+        elif allowed_course_ids:
+            query = query.where(BulkATSBatch.course_id.in_(allowed_course_ids))
         if visible_to is not None:
             assigned = select(BulkATSCandidate.batch_id).where(
                 BulkATSCandidate.assigned_reviewer_id == visible_to

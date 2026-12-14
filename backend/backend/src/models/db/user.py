@@ -109,6 +109,14 @@ class User(Base):  # type: ignore
         sqlalchemy.String(length=32), nullable=True,
         doc="One of 'admin', 'recruiter', 'placement_staff', or NULL for no staff role."
     )
+    bulk_ats_course_ids: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(
+        JSONB, nullable=True,
+        doc="Optional list of course IDs restricting Bulk ATS staff access. NULL/empty means unrestricted."
+    )
+    bulk_ats_cohort_ids: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(
+        JSONB, nullable=True,
+        doc="Optional list of cohort/batch IDs restricting Bulk ATS staff access. NULL/empty means unrestricted."
+    )
     is_super_admin: SQLAlchemyMapped[bool] = sqlalchemy_mapped_column(
         sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.text("false"),
         doc="Grants full system access, including team creation. Default false."
