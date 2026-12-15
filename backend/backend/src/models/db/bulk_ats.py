@@ -78,6 +78,18 @@ class BulkATSBatch(Base):  # type: ignore
         nullable=True,
         index=True,
     )
+    course_id: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=128), nullable=True, index=True
+    )
+    cohort_id: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Integer, nullable=True, index=True
+    )
+    course_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=200), nullable=True
+    )
+    cohort_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=200), nullable=True
+    )
     role_name: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
         sqlalchemy.String(length=160), nullable=False
     )

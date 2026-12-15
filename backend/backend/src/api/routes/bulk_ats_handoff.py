@@ -15,6 +15,7 @@ from src.api.dependencies.admin import (
     normalize_role,
 )
 from src.api.dependencies.session import get_async_session
+from src.api.routes.bulk_ats import _batch_matches_scope, _user_bulk_ats_scope
 from src.models.db.bulk_ats import BulkATSBatch, BulkATSCandidate, BulkATSHandoffMessage, BulkATSPitch
 from src.models.db.notification import Notification
 from src.models.db.team import Team
@@ -277,6 +278,16 @@ async def board(
     base = [c.merged_into_id.is_(None)]
     if run:
         base.append(c.batch_id == run)
+    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
+    scope_filter = None
+    if allowed_cohort_ids:
+        scope_filter = BulkATSBatch.cohort_id.in_(allowed_cohort_ids)
+    elif allowed_course_ids:
+        scope_filter = sa.cast(BulkATSBatch.course_id, sa.String).in_(allowed_course_ids)
+    if scope_filter is not None:
+        base.append(
+            c.batch_id.in_(sa.select(BulkATSBatch.id).where(scope_filter))
+        )
     toshare = sa.and_(c.handoff_status.in_(SCREENED), c.reviewer_decision == "shortlist")
     conditions = {"toshare": toshare, **{k: c.handoff_status == v for k, v in CARD.items()}}
     # Everyone Program has ever handed to Placement, whatever happened next.
@@ -326,7 +337,10 @@ async def board(
     if not needle and card == "waiting":
         items.sort(key=lambda x: x["reply"] is None)
     selectable = list((await session.execute(sa.select(c.id).where(*where).limit(500))).scalars()) if card in ("toshare", "waiting", "accepted") and not needle else []
-    runs = (await session.execute(sa.select(BulkATSBatch.id, BulkATSBatch.name).order_by(BulkATSBatch.created_at.desc()).limit(200))).all()
+    runs_stmt = sa.select(BulkATSBatch.id, BulkATSBatch.name)
+    if scope_filter is not None:
+        runs_stmt = runs_stmt.where(scope_filter)
+    runs = (await session.execute(runs_stmt.order_by(BulkATSBatch.created_at.desc()).limit(200))).all()
     return {"items": items, "counts": counts, "total": total, "page": page, "limit": limit, "selectable": selectable, "can": who.model_dump(), "runs": [{"id": r.id, "name": r.name} for r in runs]}
 
 
@@ -339,6 +353,11 @@ async def person(candidate_id: int, user=fastapi.Depends(get_current_bulk_ats_us
     if row is None or (not who.program and row.handoff_status in SCREENED):
         raise fastapi.HTTPException(404, "This person is not available.")
     batch = await session.get(BulkATSBatch, row.batch_id)
+    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
+    if (allowed_course_ids or allowed_cohort_ids) and (
+        batch is None or not _batch_matches_scope(batch, allowed_course_ids, allowed_cohort_ids)
+    ):
+        raise fastapi.HTTPException(403, "This candidate is outside your assigned course and batch scope.")
     messages = list((await session.execute(sa.select(BulkATSHandoffMessage).where(BulkATSHandoffMessage.candidate_id == candidate_id).order_by(BulkATSHandoffMessage.id.desc()))).scalars())
     pitches = list((await session.execute(sa.select(BulkATSPitch).where(BulkATSPitch.candidate_id == candidate_id).order_by(BulkATSPitch.id))).scalars())
     names = dict((await session.execute(sa.select(User.id, User.name).where(User.id.in_([u for u in (row.program_reviewed_by, row.placement_decided_by) if u] or [-1])))).all())

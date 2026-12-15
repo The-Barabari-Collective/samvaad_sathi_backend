@@ -797,6 +797,8 @@ _BULK_ATS_ROLES = {
     "placement staff",
     "partnership staff",
     "placement_staff",
+    "program staff",
+    "program_staff",
     "admin",
     "super admin",
     "super_admin",
@@ -835,6 +837,9 @@ async def get_current_bulk_ats_user(
         return current_user
 
     if session is not None:
+        db_role = normalize_role(getattr(current_user, "role", ""))
+        if db_role in _BULK_ATS_ROLES:
+            return current_user
         memberships = await get_user_active_memberships(current_user.id, session)
         if memberships:
             perms = calculate_user_permissions(current_user, memberships)
@@ -893,7 +898,7 @@ async def get_current_placement_handoff_user(
     if session is None and is_bulk_ats_user(current_user):
         return current_user
 
-    role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))
+    role = normalize_role(getattr(current_user, "role", ""))
     if role in _BULK_ATS_ROLES or role in {"placement lead", "placement creator", "recruiter", "placement staff"}:
         return current_user
 

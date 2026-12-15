@@ -1,0 +1,331 @@
+import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+
+from src.api.routes import bulk_ats as bulk_ats_routes
+from src.api.routes.bulk_ats import (
+    SetBulkATSRoleBody,
+    _get_authorized_batch,
+    _get_authorized_candidate,
+    create_batch,
+    get_batch,
+    get_bulk_ats_self,
+    list_batches,
+    list_bulk_ats_staff,
+    set_bulk_ats_staff_role,
+)
+
+
+def _make_user(
+    *,
+    id: int = 1,
+    email: str = "user@example.com",
+    name: str = "Test User",
+    role: str | None = "recruiter",
+    is_admin: bool = False,
+    is_super_admin: bool = False,
+    bulk_ats_course_ids=None,
+    bulk_ats_cohort_ids=None,
+):
+    return SimpleNamespace(
+        id=id,
+        email=email,
+        name=name,
+        role=role,
+        is_admin=is_admin,
+        is_super_admin=is_super_admin,
+        bulk_ats_course_ids=bulk_ats_course_ids,
+        bulk_ats_cohort_ids=bulk_ats_cohort_ids,
+    )
+
+
+def _make_batch(
+    *,
+    id: int = 10,
+    name: str = "Batch 10",
+    role_name: str = "Backend Engineer",
+    course_id: str | None = "1",
+    cohort_id: int | None = 10,
+    course_name: str | None = "Full Stack",
+    cohort_name: str | None = "Batch A",
+    created_by: int = 999,
+):
+    now = datetime.datetime(2026, 12, 13, 12, 0, tzinfo=datetime.timezone.utc)
+    return SimpleNamespace(
+        id=id,
+        name=name,
+        role_name=role_name,
+        role_description="Build APIs",
+        evaluation_intent=None,
+        required_skills=["Python"],
+        preferred_skills=[],
+        experience_mode="experienced",
+        jd_analysis={"level": "strong", "warnings": [], "riskyCriteria": []},
+        rubric_version=1,
+        rubric_snapshot={},
+        retention_until=now + datetime.timedelta(days=30),
+        status="completed",
+        opportunity_id=None,
+        course_id=course_id,
+        cohort_id=cohort_id,
+        course_name=course_name,
+        cohort_name=cohort_name,
+        created_by=created_by,
+        creator_name="Admin",
+        creator_email="admin@example.com",
+        creator=None,
+        created_at=now,
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_ats_me_returns_allowed_course_and_cohort_ids():
+    admin = _make_user(is_admin=True, role="admin", bulk_ats_course_ids=["1"], bulk_ats_cohort_ids=[10])
+    admin_me = await get_bulk_ats_self(current_user=admin)
+    assert admin_me["isAdmin"] is True
+    assert admin_me["isSuperAdmin"] is False
+    assert admin_me["allowedCourseIds"] == []
+    assert admin_me["allowedCohortIds"] == []
+
+    staff = _make_user(
+        id=2,
+        role="recruiter",
+        bulk_ats_course_ids=["1", "2"],
+        bulk_ats_cohort_ids=[10, 11],
+    )
+    staff_me = await get_bulk_ats_self(current_user=staff)
+    assert staff_me["isAdmin"] is False
+    assert staff_me["allowedCourseIds"] == ["1", "2"]
+    assert staff_me["allowedCohortIds"] == [10, 11]
+
+
+@pytest.mark.asyncio
+async def test_admin_staff_endpoints_accept_camel_and_snake_case_and_return_scope(monkeypatch):
+    admin = _make_user(id=1, email="admin@example.com", role="admin", is_admin=True)
+    target_user = _make_user(
+        id=5,
+        email="staff@example.com",
+        name="Staff Member",
+        role="recruiter",
+        bulk_ats_course_ids=["1", "2"],
+        bulk_ats_cohort_ids=[10, 11],
+    )
+
+    fake_repo = SimpleNamespace(
+        get_user_by_email=AsyncMock(return_value=target_user),
+        set_bulk_ats_role=AsyncMock(return_value=target_user),
+        list_bulk_ats_staff=AsyncMock(return_value=[target_user]),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "UserCRUDRepository", lambda async_session: fake_repo)
+
+    camel_payload = SetBulkATSRoleBody.model_validate(
+        {
+            "email": "staff@example.com",
+            "role": "recruiter",
+            "courseIds": ["1", "2"],
+            "cohortIds": [10, 11],
+        }
+    )
+    res_camel = await set_bulk_ats_staff_role(camel_payload, current_user=admin, session=None)
+    assert res_camel["courseIds"] == ["1", "2"]
+    assert res_camel["cohortIds"] == [10, 11]
+    assert res_camel["isAdmin"] is False
+    assert res_camel["isSuperAdmin"] is False
+    fake_repo.set_bulk_ats_role.assert_awaited_with(
+        email="staff@example.com",
+        role="recruiter",
+        course_ids=["1", "2"],
+        cohort_ids=[10, 11],
+    )
+
+    snake_payload = SetBulkATSRoleBody.model_validate(
+        {
+            "email": "staff@example.com",
+            "role": "program_staff",
+            "course_ids": ["3"],
+            "cohort_ids": [20],
+        }
+    )
+    await set_bulk_ats_staff_role(snake_payload, current_user=admin, session=None)
+    fake_repo.set_bulk_ats_role.assert_awaited_with(
+        email="staff@example.com",
+        role="program_staff",
+        course_ids=["3"],
+        cohort_ids=[20],
+    )
+
+    staff_list = await list_bulk_ats_staff(current_user=admin, session=None)
+    assert staff_list == [
+        {
+            "email": "staff@example.com",
+            "name": "Staff Member",
+            "role": "recruiter",
+            "isAdmin": False,
+            "isSuperAdmin": False,
+            "courseIds": ["1", "2"],
+            "cohortIds": [10, 11],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_batch_enforces_scope_for_restricted_staff(monkeypatch):
+    created_batch = _make_batch(id=42, course_id="1", cohort_id=10, course_name="Course 1", cohort_name="Batch 10")
+    fake_repo = SimpleNamespace(
+        create_batch=AsyncMock(return_value=created_batch),
+        record_audit=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: fake_repo)
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_course_cohort_names",
+        AsyncMock(return_value=("Course 1", "Batch 10")),
+    )
+
+    restricted = _make_user(
+        id=7,
+        role="recruiter",
+        bulk_ats_course_ids=["1"],
+        bulk_ats_cohort_ids=[10],
+    )
+
+    # Disallowed cohort -> 403
+    with pytest.raises(HTTPException) as exc_info:
+        await create_batch(
+            name="Run 1",
+            creator_name="",
+            creator_email="",
+            role_name="Engineer",
+            role_description="Build backend APIs with Python and FastAPI",
+            evaluation_intent="",
+            required_skills="Python",
+            preferred_skills="",
+            experience_mode="experienced",
+            retention_days=30,
+            job_profile_id=None,
+            require_project_links=None,
+            course_id="1",
+            cohort_id=99,
+            course_name=None,
+            cohort_name=None,
+            current_user=restricted,
+            session=None,
+        )
+    assert exc_info.value.status_code == 403
+
+    # Allowed cohort & course -> 201 payload with course/cohort metadata
+    res = await create_batch(
+        name="Run 1",
+        creator_name="",
+        creator_email="",
+        role_name="Engineer",
+        role_description="Build backend APIs with Python and FastAPI",
+        evaluation_intent="",
+        required_skills="Python",
+        preferred_skills="",
+        experience_mode="experienced",
+        retention_days=30,
+        job_profile_id=None,
+        require_project_links=None,
+        course_id="1",
+        cohort_id=10,
+        course_name=None,
+        cohort_name=None,
+        current_user=restricted,
+        session=None,
+    )
+    assert res["courseId"] == "1"
+    assert res["cohortId"] == 10
+    assert res["courseName"] == "Course 1"
+    assert res["cohortName"] == "Batch 10"
+
+
+@pytest.mark.asyncio
+async def test_restricted_staff_sees_admin_batches_in_scope_and_gets_403_outside_scope(monkeypatch):
+    admin_batch_in_scope = _make_batch(id=1, course_id="1", cohort_id=10, created_by=999)
+    admin_batch_out_of_scope = _make_batch(id=2, course_id="2", cohort_id=20, created_by=999)
+
+    restricted = _make_user(
+        id=7,
+        role="placement_staff",
+        bulk_ats_course_ids=["1"],
+        bulk_ats_cohort_ids=[10],
+    )
+
+    repo = SimpleNamespace(
+        get_batch=AsyncMock(
+            side_effect=lambda bid: admin_batch_in_scope if bid == 1 else admin_batch_out_of_scope
+        ),
+        get_candidate=AsyncMock(
+            return_value=SimpleNamespace(id=55, batch=admin_batch_out_of_scope)
+        ),
+        refresh_batch_status=AsyncMock(return_value="completed"),
+        count_candidates=AsyncMock(return_value=0),
+        list_batches=AsyncMock(return_value=[admin_batch_in_scope]),
+        decision_counts=AsyncMock(return_value={1: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    # list_batches passes allowed_cohort_ids & allowed_course_ids and filters
+    listed = await list_batches(
+        current_user=restricted,
+        session=None,
+        course_id="1",
+        cohort_id=10,
+    )
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id="1",
+        cohort_id=10,
+        allowed_course_ids=["1"],
+        allowed_cohort_ids=[10],
+        limit=50,
+        offset=0,
+    )
+    assert len(listed) == 1
+    assert listed[0]["courseId"] == "1"
+    assert listed[0]["cohortId"] == 10
+    assert listed[0]["courseName"] == "Full Stack"
+    assert listed[0]["cohortName"] == "Batch A"
+
+    # In-scope admin-created batch is accessible
+    detail = await get_batch(batch_id=1, current_user=restricted, session=None)
+    assert detail["id"] == 1
+    assert detail["courseId"] == "1"
+    assert detail["cohortId"] == 10
+
+    # Out-of-scope batch returns 403 Forbidden
+    with pytest.raises(HTTPException) as batch_exc:
+        await _get_authorized_batch(repo, batch_id=2, current_user=restricted)
+    assert batch_exc.value.status_code == 403
+
+    # Out-of-scope candidate returns 403 Forbidden
+    with pytest.raises(HTTPException) as cand_exc:
+        await _get_authorized_candidate(repo, candidate_id=55, current_user=restricted)
+    assert cand_exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_restricted_staff_with_course_only_scope_matches_by_course():
+    batch_same_course = _make_batch(id=3, course_id="2", cohort_id=99, created_by=999)
+    batch_other_course = _make_batch(id=4, course_id="3", cohort_id=10, created_by=999)
+    course_only_staff = _make_user(
+        id=8,
+        role="recruiter",
+        bulk_ats_course_ids=["2"],
+        bulk_ats_cohort_ids=[],
+    )
+    repo = SimpleNamespace(
+        get_batch=AsyncMock(
+            side_effect=lambda bid: batch_same_course if bid == 3 else batch_other_course
+        )
+    )
+
+    assert await _get_authorized_batch(repo, batch_id=3, current_user=course_only_staff) is batch_same_course
+    with pytest.raises(HTTPException) as exc_info:
+        await _get_authorized_batch(repo, batch_id=4, current_user=course_only_staff)
+    assert exc_info.value.status_code == 403
