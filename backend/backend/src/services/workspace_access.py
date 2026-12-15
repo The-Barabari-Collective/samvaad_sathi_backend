@@ -63,6 +63,13 @@ def _never(_a: Flags) -> bool:
     return False
 
 
+_is_team_lead_only = (
+    lambda a: not a["is_jr_facilitator"]
+    and not a["is_creator"]
+    and not a["is_team_member"]
+    and a["is_team_lead"]
+)
+
 RULES: dict[str, Callable[[Flags], bool]] = {
     "create": lambda a: _can_author(a) or a["can_access_interviews"],
     "assessments": _can_author,
@@ -90,8 +97,8 @@ RULES: dict[str, Callable[[Flags], bool]] = {
     "issues": _can_author,
     "alerts": lambda a: a["is_admin"] or (a["is_team_lead"] and not a["is_creator"]),
     "people": _never,
-    "teams": lambda a: not a["is_jr_facilitator"] and not a["is_creator"] and not a["is_team_member"] and a["is_team_lead"],
-    "course-batches": _never,
+    "teams": _is_team_lead_only,
+    "course-batches": _is_team_lead_only,
     "accommodations": _always,
 }
 
