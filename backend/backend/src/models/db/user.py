@@ -107,7 +107,7 @@ class User(Base):  # type: ignore
     # in api/dependencies/admin.py.
     role: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
         sqlalchemy.String(length=32), nullable=True,
-        doc="One of 'admin', 'recruiter', 'placement_staff', or NULL for no staff role."
+        doc="One of 'admin', 'recruiter', 'placement_staff', 'program_staff', or NULL for no staff role."
     )
     bulk_ats_course_ids: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(
         JSONB, nullable=True,

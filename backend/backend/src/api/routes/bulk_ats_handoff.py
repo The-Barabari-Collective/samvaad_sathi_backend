@@ -32,7 +32,17 @@ UTC = dt.timezone.utc
 SCREENED = ("screened", "in_program_review", "approved_for_placement")
 CARD = {"waiting": "shared_with_placement", "info": "needs_info", "accepted": "accepted_in_placement", "sent": "referred_to_hr", "declined": "rejected"}
 LANDING = "/dashboard/samvaad/opportunities"
-PROGRAM_ROLES = {"sr facilitator", "senior facilitator", "program lead", "program manager", "lead", "team lead", "creator"}
+PROGRAM_ROLES = {
+    "sr facilitator",
+    "senior facilitator",
+    "program lead",
+    "program manager",
+    "program staff",
+    "program_staff",
+    "lead",
+    "team lead",
+    "creator",
+}
 PROGRAM_MEMBERSHIP_ROLES = PROGRAM_ROLES | {"facilitator", "jr facilitator", "junior facilitator"}
 PLACEMENT_ROLES = {
     "placement lead",

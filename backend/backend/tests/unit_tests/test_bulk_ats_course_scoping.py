@@ -329,3 +329,36 @@ async def test_restricted_staff_with_course_only_scope_matches_by_course():
     with pytest.raises(HTTPException) as exc_info:
         await _get_authorized_batch(repo, batch_id=4, current_user=course_only_staff)
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_unrestricted_program_staff_can_access_batches(monkeypatch):
+    admin_batch = _make_batch(id=10, course_id="5", cohort_id=50, created_by=999)
+    program_staff = _make_user(
+        id=9,
+        role="program_staff",
+        bulk_ats_course_ids=None,
+        bulk_ats_cohort_ids=None,
+    )
+    repo = SimpleNamespace(
+        get_batch=AsyncMock(return_value=admin_batch),
+        list_batches=AsyncMock(return_value=[admin_batch]),
+        decision_counts=AsyncMock(return_value={10: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    assert await _get_authorized_batch(repo, batch_id=10, current_user=program_staff) is admin_batch
+
+    listed = await list_batches(current_user=program_staff, session=None)
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id=None,
+        cohort_id=None,
+        allowed_course_ids=None,
+        allowed_cohort_ids=None,
+        limit=50,
+        offset=0,
+    )
+    assert len(listed) == 1
+    assert listed[0]["id"] == 10

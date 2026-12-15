@@ -513,6 +513,18 @@ async def _resolve_course_cohort_names(
     return resolved[0]
 
 
+_CROSS_BATCH_VIEW_ROLES = {
+    "placement staff",
+    "placement_staff",
+    "placement lead",
+    "placement_lead",
+    "placement coordinator",
+    "placement_coordinator",
+    "program staff",
+    "program_staff",
+}
+
+
 async def _can_user_access_batch(
     repo: BulkATSCRUDRepository,
     current_user: User,
@@ -529,14 +541,7 @@ async def _can_user_access_batch(
         return True
 
     role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))
-    if role in {
-        "placement staff",
-        "placement_staff",
-        "placement lead",
-        "placement_lead",
-        "placement coordinator",
-        "placement_coordinator",
-    }:
+    if role in _CROSS_BATCH_VIEW_ROLES:
         return True
 
     session = getattr(repo, "session", None)
@@ -886,14 +891,7 @@ async def list_batches(
         can_view_all = True
     elif not is_restricted:
         role = normalize_role(getattr(current_user, "_token_role", "") or getattr(current_user, "role", ""))
-        if role in {
-            "placement staff",
-            "placement_staff",
-            "placement lead",
-            "placement_lead",
-            "placement coordinator",
-            "placement_coordinator",
-        }:
+        if role in _CROSS_BATCH_VIEW_ROLES:
             can_view_all = True
         elif session is not None and hasattr(current_user, "id"):
             try:
@@ -1896,7 +1894,7 @@ async def review_candidate(
             )
         except EntityDoesNotExist:
             reviewer = None
-        if reviewer is None or reviewer.role not in {"recruiter", "placement_staff"}:
+        if reviewer is None or reviewer.role not in {"recruiter", "placement_staff", "program_staff"}:
             raise HTTPException(
                 status_code=400,
                 detail="assigned_reviewer_id must belong to Bulk ATS staff",
