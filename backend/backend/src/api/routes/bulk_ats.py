@@ -2390,8 +2390,55 @@ async def disconnect_google_drive(
     return None
 
 
+async def _get_led_team_ids(
+    current_user: User,
+    session: SQLAlchemyAsyncSession | None,
+) -> set[int]:
+    if session is None or not hasattr(session, "execute"):
+        return set()
+    user_id = getattr(current_user, "id", None)
+    if not user_id:
+        return set()
+    memberships = await get_user_active_memberships(user_id, session)
+    led_ids: set[int] = set()
+    for item in memberships:
+        member = (
+            item[0]
+            if isinstance(item, (tuple, list)) or hasattr(item, "__getitem__")
+            else item
+        )
+        role = normalize_role(getattr(member, "access_role", ""))
+        team_id = getattr(member, "team_id", None)
+        if role in {"lead", "team lead", "manager"} and team_id:
+            led_ids.add(int(team_id))
+    return led_ids
+
+
+async def _get_led_team_member_emails(
+    led_team_ids: set[int],
+    session: SQLAlchemyAsyncSession,
+) -> set[str]:
+    if not led_team_ids:
+        return set()
+    from src.models.db.team_member import TeamMember
+
+    stmt = (
+        sa.select(User.email)
+        .join(TeamMember, TeamMember.user_id == User.id)
+        .where(
+            TeamMember.team_id.in_(list(led_team_ids)),
+            TeamMember.status == "active",
+        )
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return {str(e).strip().lower() for e in rows if e}
+
+
 @router.get("/me")
-async def get_bulk_ats_self(current_user: User = Depends(get_current_bulk_ats_user)):
+async def get_bulk_ats_self(
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
     """Lets the frontend decide what to show (e.g. the staff-access admin tab)
     without duplicating the RBAC logic in get_current_bulk_ats_user client-side.
     Reaching this route at all already proves bulk-ats access; isAdmin and isSuperAdmin further
@@ -2400,6 +2447,7 @@ async def get_bulk_ats_self(current_user: User = Depends(get_current_bulk_ats_us
 
     is_admin = is_admin_user(current_user)
     is_super_admin = is_super_admin_user(current_user)
+    is_team_lead = False if is_admin else bool(await _get_led_team_ids(current_user, session))
     allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
 
     return {
@@ -2408,6 +2456,8 @@ async def get_bulk_ats_self(current_user: User = Depends(get_current_bulk_ats_us
         "role": current_user.role or ("super_admin" if is_super_admin else ("admin" if is_admin else "user")),
         "isAdmin": is_admin,
         "isSuperAdmin": is_super_admin,
+        "isTeamLead": is_team_lead,
+        "canManageAccess": is_admin or is_team_lead,
         "allowedCourseIds": allowed_course_ids,
         "allowedCohortIds": allowed_cohort_ids,
         "canManagePlacementHandoff": True,
@@ -2453,18 +2503,22 @@ async def list_bulk_ats_staff(
     current_user: User = Depends(get_current_admin_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
-    """Admin-only: who currently has Bulk ATS access. Gated by
-    is_admin_user (the existing is_admin/ADMIN_EMAILS grant,
-    reachable today via SamvaadAdminsTab) rather than
-    get_current_bulk_ats_user, so granting access can't be bootstrapped by
-    someone who only has access themselves."""
-    if not is_admin_user(current_user):
+    """Admin or Team Lead: who currently has Bulk ATS access.
+    Admins see all staff; Team Leads see only active members of teams they lead."""
+    is_admin = is_admin_user(current_user)
+    led_team_ids = set() if is_admin else await _get_led_team_ids(current_user, session)
+    if not is_admin and not led_team_ids:
         raise HTTPException(
             status_code=fastapi.status.HTTP_403_FORBIDDEN,
-            detail="Administrator access required.",
+            detail="Administrator or team lead access required.",
         )
     user_repo = UserCRUDRepository(async_session=session)
     staff = await user_repo.list_bulk_ats_staff()
+    if not is_admin:
+        allowed_emails = await _get_led_team_member_emails(led_team_ids, session)
+        staff = [
+            u for u in staff if (u.email or "").strip().lower() in allowed_emails
+        ]
     return [_serialize_bulk_ats_staff(u) for u in staff]
 
 
@@ -2474,10 +2528,12 @@ async def set_bulk_ats_staff_role(
     current_user: User = Depends(get_current_admin_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
-    if not is_admin_user(current_user):
+    is_admin = is_admin_user(current_user)
+    led_team_ids = set() if is_admin else await _get_led_team_ids(current_user, session)
+    if not is_admin and not led_team_ids:
         raise HTTPException(
             status_code=fastapi.status.HTTP_403_FORBIDDEN,
-            detail="Administrator access required.",
+            detail="Administrator or team lead access required.",
         )
     from src.utilities.exceptions.database import EntityDoesNotExist
 
@@ -2489,6 +2545,18 @@ async def set_bulk_ats_staff_role(
             status_code=404,
             detail="No Samvaad Saathi account exists for this email yet",
         )
+    if not is_admin:
+        if is_admin_user(user) or is_super_admin_user(user):
+            raise HTTPException(
+                status_code=fastapi.status.HTTP_403_FORBIDDEN,
+                detail="Only administrators can modify administrator access.",
+            )
+        allowed_emails = await _get_led_team_member_emails(led_team_ids, session)
+        if (user.email or "").strip().lower() not in allowed_emails:
+            raise HTTPException(
+                status_code=fastapi.status.HTTP_403_FORBIDDEN,
+                detail="You can only manage Bulk ATS access for members of teams you lead.",
+            )
     normalized_course_ids = (
         _normalize_course_ids(payload.course_ids)
         if payload.course_ids is not None

@@ -362,3 +362,53 @@ async def test_unrestricted_program_staff_can_access_batches(monkeypatch):
     )
     assert len(listed) == 1
     assert listed[0]["id"] == 10
+
+
+@pytest.mark.asyncio
+async def test_team_lead_can_manage_only_led_team_members(monkeypatch):
+    lead = _make_user(id=20, email="lead@example.com", role=None, is_admin=False)
+    in_team_user = _make_user(id=21, email="member@example.com", name="Member", role="program_staff")
+    outsider_user = _make_user(id=22, email="outsider@example.com", name="Outsider", role="recruiter")
+    admin_target = _make_user(id=23, email="boss@example.com", name="Boss", role="admin", is_admin=True)
+
+    fake_repo = SimpleNamespace(
+        list_bulk_ats_staff=AsyncMock(return_value=[in_team_user, outsider_user]),
+        get_user_by_email=AsyncMock(
+            side_effect=lambda email: {
+                "member@example.com": in_team_user,
+                "outsider@example.com": outsider_user,
+                "boss@example.com": admin_target,
+            }[email]
+        ),
+        set_bulk_ats_role=AsyncMock(return_value=in_team_user),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "UserCRUDRepository", lambda async_session=None: fake_repo)
+    monkeypatch.setattr(bulk_ats_routes, "_get_led_team_ids", AsyncMock(return_value={7}))
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_get_led_team_member_emails",
+        AsyncMock(return_value={"member@example.com"}),
+    )
+
+    staff = await list_bulk_ats_staff(current_user=lead, session=None)
+    assert [s["email"] for s in staff] == ["member@example.com"]
+
+    payload = SetBulkATSRoleBody.model_validate(
+        {"email": "member@example.com", "role": "program_staff", "courseIds": ["1"]}
+    )
+    res = await set_bulk_ats_staff_role(payload, current_user=lead, session=None)
+    assert res["email"] == "member@example.com"
+
+    outsider_payload = SetBulkATSRoleBody.model_validate(
+        {"email": "outsider@example.com", "role": "recruiter"}
+    )
+    with pytest.raises(HTTPException) as exc_outsider:
+        await set_bulk_ats_staff_role(outsider_payload, current_user=lead, session=None)
+    assert exc_outsider.value.status_code == 403
+
+    admin_payload = SetBulkATSRoleBody.model_validate(
+        {"email": "boss@example.com", "role": None}
+    )
+    with pytest.raises(HTTPException) as exc_admin:
+        await set_bulk_ats_staff_role(admin_payload, current_user=lead, session=None)
+    assert exc_admin.value.status_code == 403
