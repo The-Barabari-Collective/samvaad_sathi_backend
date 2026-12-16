@@ -1,4 +1,5 @@
 import datetime
+import typing
 
 import pydantic
 
@@ -20,6 +21,7 @@ class UserLogin(BaseSchemaModel):
     # passwords of accounts created before the policy existed, so those users
     # can sign in (and be prompted to change it) rather than being locked out.
     password: str = pydantic.Field(max_length=128)
+    portal: typing.Literal["admin", "team"] | None = None
 
 
 # ------------------------------
@@ -78,6 +80,7 @@ class SessionUserProfile(BaseSchemaModel):
     lead_team_ids: list[int] | None = None
     colleges: list[str] | None = None
     domain: str | None = None
+    allowed_domains: list[str] | None = None
     purposes: list[str] | None = None
     can_create_roles: bool = False
     can_access_ats: bool = False

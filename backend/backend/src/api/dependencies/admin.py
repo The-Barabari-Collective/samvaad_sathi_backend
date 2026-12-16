@@ -231,6 +231,7 @@ def calculate_user_permissions(
             "can_edit": True,
             "is_view_only": False,
             "colleges": None,
+            "domains": None,
             "is_team_lead": True,
             "can_access_dashboard": True,
             "can_access_students": True,
@@ -254,6 +255,9 @@ def calculate_user_permissions(
     is_program_member = False
     junior_colleges: list[str] = []
     sr_colleges: list[str] = []
+    scoped_domains: list[str] = []
+
+    from src.services.mappings import parse_assigned_domains
 
     all_purposes: set[str] = set()
     has_explicit_purposes = False
@@ -310,6 +314,7 @@ def calculate_user_permissions(
                 sr_colleges.extend(
                     [c for c in member.colleges if isinstance(c, str) and c.strip()]
                 )
+            scoped_domains.extend(parse_assigned_domains(getattr(member, "domain", None)))
         elif m_role in JUNIOR_ROLES:
             is_junior_facilitator = True
             if (
@@ -320,6 +325,7 @@ def calculate_user_permissions(
                 junior_colleges.extend(
                     [c for c in member.colleges if isinstance(c, str) and c.strip()]
                 )
+            scoped_domains.extend(parse_assigned_domains(getattr(member, "domain", None)))
         elif m_role in {"creator"}:
             if is_placement:
                 is_placement_creator = True
@@ -329,6 +335,9 @@ def calculate_user_permissions(
                 is_program_creator = True
                 if not member_has_purposes:
                     program_creator_unrestricted = True
+            scoped_domains.extend(parse_assigned_domains(getattr(member, "domain", None)))
+        elif m_role in {"facilitator"}:
+            scoped_domains.extend(parse_assigned_domains(getattr(member, "domain", None)))
         elif m_role in TEAM_MEMBER_ROLES:
             is_team_member = True
 
@@ -513,12 +522,25 @@ def calculate_user_permissions(
         can_access_practice_interview = can_access_practice_interview and can_access_interviews
         is_view_only = not (can_edit or can_create_roles)
 
+    # 4. Domain Scoping:
+    # Admins and Team Leads have unrestricted cross-domain access (None).
+    # Senior Facilitators, Junior Facilitators, and Creators with assigned domain(s)
+    # are strictly restricted to those domains; legacy accounts with no valid domain
+    # assigned remain unrestricted (None) for backward compatibility.
+    if is_team_lead:
+        domains: list[str] | None = None
+    elif scoped_domains and (is_sr_facilitator or is_junior_facilitator or is_placement_creator or is_program_creator):
+        domains = list(dict.fromkeys(scoped_domains))
+    else:
+        domains = None
+
     return {
         "can_create_roles": can_create_roles,
         "can_access_ats": can_access_ats,
         "can_edit": can_edit,
         "is_view_only": is_view_only,
         "colleges": colleges,
+        "domains": domains,
         "is_team_lead": is_team_lead,
         "can_access_dashboard": can_access_dashboard,
         "can_access_students": can_access_students,
@@ -789,6 +811,93 @@ async def verify_college_access(
         raise fastapi.HTTPException(
             status_code=fastapi.status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to access data for '{college_name}'.",
+        )
+
+
+async def get_user_allowed_domains(
+    user: User | dict,
+    session,
+) -> set[str] | None:
+    """Return set of allowed lowercase domain keys (e.g. {'it', 'design', 'sales'}), or None if unrestricted.
+
+    - Super Admins, Global Admins, and Team Leads return None (unrestricted).
+    - Senior Facilitators, Junior Facilitators, and Creators with assigned domain(s)
+      return the set of their assigned lowercase domain keys.
+    - Legacy accounts without valid domain assignments return None.
+    """
+    if isinstance(user, dict):
+        if user.get("is_admin") or user.get("is_super_admin"):
+            return None
+        user_id = user.get("id")
+        if session is None or not user_id:
+            return None
+        memberships = await get_user_active_memberships(user_id, session)
+        if not memberships:
+            return None
+        perms = calculate_user_permissions(user, memberships)
+        domains = perms.get("domains")
+        return set(domains) if domains is not None else None
+
+    if is_admin_user(user):
+        return None
+    if session is None or not getattr(user, "id", None):
+        return None
+
+    memberships = await get_user_active_memberships(user.id, session)
+    if not memberships:
+        return None
+
+    perms = calculate_user_permissions(user, memberships)
+    domains = perms.get("domains")
+    return set(domains) if domains is not None else None
+
+
+async def can_view_unpublished_job_profiles(
+    user: User | dict,
+    session,
+) -> bool:
+    """Return True for staff/creators/team leads/facilitators who can view Draft/Review roles on Creator Portal.
+
+    Students (with no staff memberships and non-staff token role) return False so they only see PUBLISHED roles.
+    """
+    if isinstance(user, dict):
+        if user.get("is_admin") or user.get("is_super_admin"):
+            return True
+        role = normalize_role(user.get("role", ""))
+        return role in STAFF_ROLES
+
+    if is_admin_user(user):
+        return True
+
+    if session is not None and getattr(user, "id", None):
+        memberships = await get_user_active_memberships(user.id, session)
+        if memberships:
+            return True
+
+    token_role = normalize_role(
+        getattr(user, "_token_role", "") or getattr(user, "role", "")
+    )
+    return token_role in STAFF_ROLES
+
+
+async def verify_domain_access(
+    user: User | dict,
+    domain_name: str | None,
+    session,
+) -> None:
+    """Raise 403 Forbidden if the user is domain-scoped and `domain_name` is outside their assigned domains."""
+    allowed = await get_user_allowed_domains(user, session)
+    if allowed is None:
+        return
+
+    clean_req = (domain_name or "").strip().lower()
+    if not clean_req or clean_req not in allowed:
+        allowed_display = ", ".join(sorted(d.upper() for d in allowed))
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Access denied. You only have access to domain(s): {allowed_display}."
+            ),
         )
 
 

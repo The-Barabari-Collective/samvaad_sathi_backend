@@ -76,3 +76,24 @@ TRACK_TO_CATEGORY: dict[str, list[str]] = {
     ],
 }
 
+VALID_DOMAINS: frozenset[str] = frozenset(TRACK_TO_CATEGORY.keys())
+
+
+def parse_assigned_domains(raw: str | None) -> list[str]:
+    """Parse a comma-separated TeamMember.domain string into ordered, valid lowercase domain keys.
+
+    Legacy team-type values (e.g. 'program', 'placement') that are not in VALID_DOMAINS are ignored
+    so they do not accidentally lock a user out of all role categories.
+    """
+    if not raw or not isinstance(raw, str):
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if cleaned in VALID_DOMAINS and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+

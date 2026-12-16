@@ -13,11 +13,9 @@ from src.models.db.user import User
 
 
 def student_only():
-    """WHERE clause on User: not an active team member, no staff role, not an admin."""
+    """WHERE clause on User: not a team member (active or soft-deleted), no staff role, not an admin."""
     staff = sa.exists(
-        sa.select(TeamMember.id).where(
-            TeamMember.user_id == User.id, TeamMember.status == "active"
-        )
+        sa.select(TeamMember.id).where(TeamMember.user_id == User.id)
     )
     return sa.and_(
         ~staff,

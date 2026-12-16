@@ -3,12 +3,9 @@
 import fastapi
 
 from src.api.dependencies.admin import (
-    JUNIOR_ROLES,
-    LEAD_ROLES,
     get_current_creator_user,
-    get_user_active_memberships,
-    is_admin_user,
-    normalize_role,
+    get_user_allowed_domains,
+    verify_domain_access,
 )
 from src.api.dependencies.repository import get_repository
 from src.api.routes.job_profiles_v2 import (
@@ -35,49 +32,18 @@ from src.repository.crud.job_profile import JobProfileCRUDRepository
 router = fastapi.APIRouter(prefix="/v2", tags=["job-profiles-v2"])
 
 
-async def _resolve_effective_category(current_user, session, requested_category: str | None = None) -> str | None:
-    """Scope facilitators with an assigned team domain to that domain."""
-    if isinstance(current_user, dict):
-        user_id = current_user.get("id")
-        user_role = normalize_role(current_user.get("role", ""))
-        is_admin = current_user.get("is_admin", False)
-        is_lead = user_role in LEAD_ROLES
-    else:
-        user_id = getattr(current_user, "id", None)
-        user_role = normalize_role(
-            getattr(current_user, "_token_role", "") or getattr(current_user, "role", "")
-        )
-        is_admin = is_admin_user(current_user)
-        is_lead = user_role in LEAD_ROLES
-    if is_admin or is_lead:
-        return requested_category
-    facilitator_roles = JUNIOR_ROLES | {"sr facilitator", "senior facilitator", "facilitator"}
-    user_domain = None
-    is_facilitator = user_role in facilitator_roles
-    if session is not None and user_id is not None:
-        try:
-            memberships = await get_user_active_memberships(user_id, session)
-            for item in memberships:
-                member = item[0] if isinstance(item, (tuple, list)) or hasattr(item, "__getitem__") else item
-                m_role = normalize_role(getattr(member, "access_role", "") or getattr(member, "role", ""))
-                if m_role in LEAD_ROLES:
-                    return requested_category
-                if m_role in facilitator_roles:
-                    is_facilitator = True
-                m_domain = getattr(member, "domain", None)
-                if m_domain and isinstance(m_domain, str) and m_domain.strip():
-                    user_domain = m_domain.strip()
-        except Exception:
-            pass
-    if is_facilitator and user_domain:
-        return user_domain
-    return requested_category
-
-
-async def _practice_template(repo: JobProfileCRUDRepository, profile_id: int, *, editable: bool = False):
+async def _practice_template(
+    repo: JobProfileCRUDRepository,
+    profile_id: int,
+    *,
+    editable: bool = False,
+    current_user=None,
+):
     profile = await repo.get_practice_for_update(profile_id, editable=editable)
     if profile is None:
         raise fastapi.HTTPException(404, "Practice template not found")
+    if current_user is not None:
+        await verify_domain_access(current_user, profile.category, repo.async_session)
     return profile
 
 
@@ -101,10 +67,13 @@ async def update_practice_template(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    await _practice_template(job_profile_repo, profile_id, editable=True)
+    await _practice_template(job_profile_repo, profile_id, editable=True, current_user=current_user)
+    update_data = payload.model_dump(exclude_unset=True)
+    if "category" in update_data and update_data["category"] is not None:
+        await verify_domain_access(current_user, update_data["category"], job_profile_repo.async_session)
     profile = await job_profile_repo.update_profile(
         profile_id,
-        payload.model_dump(exclude_unset=True),
+        update_data,
         expected_interview_mode="practice",
     )
     return JobProfileResponse.model_validate(profile)
@@ -123,7 +92,7 @@ async def add_practice_question(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    await _practice_template(job_profile_repo, profile_id, editable=True)
+    await _practice_template(job_profile_repo, profile_id, editable=True, current_user=current_user)
     questions = await job_profile_repo.get_job_profile_questions(
         job_profile_id=profile_id
     )
@@ -213,17 +182,13 @@ async def list_practice_templates(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    effective_category = (
-        await _resolve_effective_category(
-            current_user=current_user,
-            session=job_profile_repo.async_session,
-            requested_category=category,
-        )
-        if category and category != "all"
-        else None
+    allowed_domains = await get_user_allowed_domains(
+        current_user, job_profile_repo.async_session
     )
+    effective_category = category if category and category != "all" else None
     profiles = await job_profile_repo.list_profiles(
         category=effective_category,
+        allowed_domains=allowed_domains,
         limit=limit,
         offset=offset,
         is_admin=True,
@@ -233,13 +198,18 @@ async def list_practice_templates(
     )
     total = await job_profile_repo.count_profiles(
         category=effective_category,
+        allowed_domains=allowed_domains,
         is_admin=True,
         interview_mode="practice",
         search=q,
         status=status,
     )
     status_counts = await job_profile_repo.status_counts(
-        category=effective_category, is_admin=True, interview_mode="practice", search=q
+        category=effective_category,
+        allowed_domains=allowed_domains,
+        is_admin=True,
+        interview_mode="practice",
+        search=q,
     )
     return JobProfileListResponse(
         items=profiles, total=total, status_counts=status_counts
@@ -258,7 +228,7 @@ async def delete_practice_question(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
-    await _practice_template(job_profile_repo, profile_id, editable=True)
+    await _practice_template(job_profile_repo, profile_id, editable=True, current_user=current_user)
     question = await job_profile_repo.get_question_by_id(question_id=question_id)
     if question is None or question.job_profile_id != profile_id:
         raise fastapi.HTTPException(404, "Practice question not found")
@@ -278,6 +248,7 @@ async def get_practice_template(
     profile = await job_profile_repo.get_by_id(job_profile_id=profile_id)
     if profile is None or profile.interview_mode != "practice":
         raise fastapi.HTTPException(404, "Practice template not found")
+    await verify_domain_access(current_user, profile.category, job_profile_repo.async_session)
     return JobProfileResponse.model_validate(profile)
 
 
@@ -293,6 +264,10 @@ async def clone_practice_template(
         get_repository(repo_type=JobProfileCRUDRepository)
     ),
 ):
+    profile = await job_profile_repo.get_by_id(job_profile_id=profile_id)
+    if profile is None or profile.interview_mode != "practice":
+        raise fastapi.HTTPException(404, "Practice template not found")
+    await verify_domain_access(current_user, profile.category, job_profile_repo.async_session)
     return JobProfileResponse.model_validate(
         await job_profile_repo.clone_profile(
             profile_id, user_id=current_user.id, purpose="practice"

@@ -3,7 +3,13 @@ from fastapi import File, UploadFile
 from typing import List, Optional
 import logging
 from src.api.dependencies.auth import get_current_user
-from src.api.dependencies.admin import get_current_creator_user
+from src.api.dependencies.admin import (
+    can_view_unpublished_job_profiles,
+    get_current_creator_user,
+    get_user_allowed_domains,
+    is_admin_user,
+    verify_domain_access,
+)
 from src.api.dependencies.repository import get_repository
 from src.models.schemas.job_profile import (
     InterviewMode,
@@ -44,10 +50,9 @@ from src.models.schemas.job_profile import (
 )
 from src.services.file_processor import validate_file
 from src.services.skills_extractor import extract_skills_from_text
-from src.repository.crud.job_profile import JobProfileCRUDRepository
+from src.repository.crud.job_profile import JobProfileCRUDRepository, JobProfileInUseError
 from src.services.llm import generate_interview_questions_with_llm
 from src.services.syllabus_service import syllabus_service
-from src.api.dependencies.admin import is_admin_user
 from src.worker.queue import enqueue_job, get_job_status
 
 def check_is_admin_dep(current_user=fastapi.Depends(get_current_user)) -> bool:
@@ -93,7 +98,8 @@ async def get_job_profiles_summary(
     - Approved (default 0)
     - Rejected (default 0)
     """
-    summary_data = await job_profile_repo.get_summary()
+    allowed_domains = await get_user_allowed_domains(current_user, job_profile_repo.async_session)
+    summary_data = await job_profile_repo.get_summary(allowed_domains=allowed_domains)
     return JobProfileSummaryResponse(**summary_data)
 
 @router.get(
@@ -111,11 +117,19 @@ async def list_job_profiles(
         alias="interviewMode",
         description="Only roles of this kind. The Practice feature asks for 'practice', assessments for 'assessment'.",
     ),
-    is_admin: bool = fastapi.Depends(check_is_admin_dep),
+    current_user=fastapi.Depends(get_current_user),
     job_profile_repo: JobProfileCRUDRepository = fastapi.Depends(get_repository(repo_type=JobProfileCRUDRepository)),
 ) -> JobProfileListResponse:
+    is_staff_viewer = await can_view_unpublished_job_profiles(
+        current_user, job_profile_repo.async_session
+    )
+    allowed_domains = await get_user_allowed_domains(current_user, job_profile_repo.async_session)
     profiles = await job_profile_repo.list_profiles(
-        category=category, limit=limit, is_admin=is_admin, interview_mode=interview_mode
+        category=category,
+        allowed_domains=allowed_domains,
+        limit=limit,
+        is_admin=is_staff_viewer,
+        interview_mode=interview_mode,
     )
     return JobProfileListResponse(items=profiles, total=len(profiles))
 
@@ -131,6 +145,7 @@ async def create_job_profile(
     current_user=fastapi.Depends(get_current_creator_user),
     job_profile_repo: JobProfileCRUDRepository = fastapi.Depends(get_repository(repo_type=JobProfileCRUDRepository)),
 ) -> JobProfileResponse:
+    await verify_domain_access(current_user, payload.category, job_profile_repo.async_session)
     profile = await job_profile_repo.create_profile(
         job_name=payload.job_name,
         job_description=payload.job_description,
@@ -159,7 +174,16 @@ async def update_job_profile(
     current_user=fastapi.Depends(get_current_creator_user),
     job_profile_repo: JobProfileCRUDRepository = fastapi.Depends(get_repository(repo_type=JobProfileCRUDRepository)),
 ) -> JobProfileResponse:
+    existing_profile = await job_profile_repo.get_by_id(job_profile_id=job_profile_id)
+    if not existing_profile:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_404_NOT_FOUND,
+            detail=f"Job profile with ID {job_profile_id} not found"
+        )
+    await verify_domain_access(current_user, existing_profile.category, job_profile_repo.async_session)
     update_data = payload.model_dump(exclude_unset=True)
+    if "category" in update_data and update_data["category"] is not None:
+        await verify_domain_access(current_user, update_data["category"], job_profile_repo.async_session)
     
     updated_profile = await job_profile_repo.update_profile(
         profile_id=job_profile_id,
@@ -219,6 +243,7 @@ async def get_job_profile_review(
             status_code=fastapi.status.HTTP_404_NOT_FOUND,
             detail=f"Job profile with ID {job_profile_id} not found"
         )
+    await verify_domain_access(current_user, profile.category, job_profile_repo.async_session)
 
     # 2. Fetch all linked questions
     questions = await job_profile_repo.get_job_profile_questions(job_profile_id=job_profile_id)
@@ -326,6 +351,7 @@ async def submit_job_profile(
             status_code=fastapi.status.HTTP_404_NOT_FOUND,
             detail="Job profile not found"
         )
+    await verify_domain_access(current_user, profile.category, job_profile_repo.async_session)
 
     # 2. Fetch all linked questions
     questions = await job_profile_repo.get_job_profile_questions(job_profile_id=job_profile_id)
@@ -370,7 +396,20 @@ async def delete_job_profile(
     current_user=fastapi.Depends(get_current_creator_user),
     job_profile_repo: JobProfileCRUDRepository = fastapi.Depends(get_repository(repo_type=JobProfileCRUDRepository)),
 ) -> JobProfileDeleteResponse:
-    deleted = await job_profile_repo.delete(job_profile_id=job_profile_id)
+    profile = await job_profile_repo.get_by_id(job_profile_id=job_profile_id)
+    if not profile:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_404_NOT_FOUND,
+            detail=f"Job profile with ID {job_profile_id} not found"
+        )
+    await verify_domain_access(current_user, profile.category, job_profile_repo.async_session)
+    try:
+        deleted = await job_profile_repo.delete(job_profile_id=job_profile_id)
+    except JobProfileInUseError as exc:
+        raise fastapi.HTTPException(
+            status_code=fastapi.status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     if not deleted:
         raise fastapi.HTTPException(
             status_code=fastapi.status.HTTP_404_NOT_FOUND,
