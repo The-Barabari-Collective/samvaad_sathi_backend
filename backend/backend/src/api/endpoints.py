@@ -146,3 +146,5 @@ from src.api.routes.readiness import router as readiness_router
 router.include_router(router=readiness_router)
 from src.api.routes.opportunity_handoff import router as opportunity_handoff_router
 router.include_router(router=opportunity_handoff_router)
+from src.api.routes.staff_communication import router as staff_communication_router
+router.include_router(router=staff_communication_router)

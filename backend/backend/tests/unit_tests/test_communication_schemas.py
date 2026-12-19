@@ -12,6 +12,7 @@ from src.models.db import (
 )
 from src.models.schemas.communication import (
     CommunicationUnitCreateRequest,
+    CommunicationUnitUpdateRequest,
     CriterionConfigInput,
     UnitCriteriaUpdateRequest,
     extract_youtube_video_id,
@@ -94,3 +95,38 @@ def test_criteria_weights_must_total_100():
                 CriterionConfigInput(criterion_key="confidence", label="Confidence", method="llm_rubric", weight=30),
             ]
         )
+
+
+def test_whitespace_only_names_and_normalized_duplicate_keys_rejected():
+    with pytest.raises(ValidationError):
+        CommunicationUnitCreateRequest(position=1, slug="who-am-i", title="   ")
+
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(criterion_key="  ", label="Valid Label", method="llm_rubric", weight=50)
+
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(criterion_key="confidence", label="   ", method="llm_rubric", weight=50)
+
+    with pytest.raises(ValidationError):
+        UnitCriteriaUpdateRequest(
+            criteria=[
+                CriterionConfigInput(criterion_key="confidence", label="Confidence 1", method="llm_rubric", weight=50),
+                CriterionConfigInput(criterion_key=" confidence ", label="Confidence 2", method="llm_rubric", weight=50),
+            ]
+        )
+
+
+def test_update_schema_rejects_explicit_null_for_non_nullable_fields():
+    with pytest.raises(ValidationError):
+        CommunicationUnitUpdateRequest.model_validate({"title": None})
+
+    with pytest.raises(ValidationError):
+        CommunicationUnitUpdateRequest.model_validate({"introContent": None})
+
+    with pytest.raises(ValidationError):
+        CommunicationUnitUpdateRequest.model_validate({"passingPercentage": None})
+
+    # Omitting fields or clearing YouTube via clear_video / None is allowed.
+    ok = CommunicationUnitUpdateRequest.model_validate({"clearVideo": True, "youtubeUrlOrId": None})
+    assert ok.clear_video is True
+    assert ok.youtube_url_or_id is None

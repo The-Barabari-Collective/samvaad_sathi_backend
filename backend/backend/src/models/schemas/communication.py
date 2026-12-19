@@ -63,6 +63,13 @@ class CriterionConfigInput(BaseSchemaModel):
     config_json: dict[str, Any] = pydantic.Field(default_factory=dict)
     sort_order: int = pydantic.Field(default=0, ge=0)
 
+    @pydantic.field_validator("criterion_key", "label", mode="before")
+    @classmethod
+    def _strip_required_strings(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
 
 class CriterionResponse(BaseSchemaModel):
     """Persisted evaluation criterion returned by the API."""
@@ -109,6 +116,13 @@ class CommunicationUnitCreateRequest(BaseSchemaModel):
     max_duration_sec: int = pydantic.Field(default=120, ge=15, le=600)
     passing_percentage: float = pydantic.Field(default=60.0, ge=0, le=100)
 
+    @pydantic.field_validator("title", mode="before")
+    @classmethod
+    def _strip_title(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     @pydantic.field_validator("slug")
     @classmethod
     def _validate_slug(cls, value: str) -> str:
@@ -129,6 +143,29 @@ class CommunicationUnitCreateRequest(BaseSchemaModel):
         return self
 
 
+_NON_NULLABLE_UPDATE_FIELDS = frozenset(
+    {
+        "title",
+        "intro_content",
+        "introContent",
+        "tips_json",
+        "tipsJson",
+        "video_required",
+        "videoRequired",
+        "assessment_instructions",
+        "assessmentInstructions",
+        "min_duration_sec",
+        "minDurationSec",
+        "max_duration_sec",
+        "maxDurationSec",
+        "passing_percentage",
+        "passingPercentage",
+        "clear_video",
+        "clearVideo",
+    }
+)
+
+
 class CommunicationUnitUpdateRequest(BaseSchemaModel):
     """Update unit metadata, intro, YouTube link, or assessment settings."""
 
@@ -142,6 +179,22 @@ class CommunicationUnitUpdateRequest(BaseSchemaModel):
     min_duration_sec: int | None = pydantic.Field(default=None, ge=5, le=300)
     max_duration_sec: int | None = pydantic.Field(default=None, ge=15, le=600)
     passing_percentage: float | None = pydantic.Field(default=None, ge=0, le=100)
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_nulls(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in _NON_NULLABLE_UPDATE_FIELDS:
+                if key in data and data[key] is None:
+                    raise ValueError(f"Field '{key}' cannot be null.")
+        return data
+
+    @pydantic.field_validator("title", mode="before")
+    @classmethod
+    def _strip_title(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
     @pydantic.field_validator("youtube_url_or_id")
     @classmethod
