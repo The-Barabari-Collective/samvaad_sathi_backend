@@ -39,6 +39,8 @@ from src.config.manager import settings
 from src.models.db.bulk_ats import (
     BulkATSBatch,
     BulkATSCandidate,
+    BulkATSCourseDefaultJD,
+    BulkATSCourseJDChangeRequest,
     BulkATSHandoffStatus,
 )
 from src.models.db.notification import Notification
@@ -423,6 +425,8 @@ def _batch_matches_scope(
     batch_cohort_id = getattr(batch, "cohort_id", None)
     batch_course_id = _normalize_course_id(getattr(batch, "course_id", None))
     if allowed_cohort_ids:
+        if batch_cohort_id is None:
+            return bool(allowed_course_ids and batch_course_id in allowed_course_ids)
         return batch_cohort_id in allowed_cohort_ids
     if allowed_course_ids:
         return batch_course_id in allowed_course_ids
@@ -766,6 +770,28 @@ async def create_batch(
     parsed_required_skills = _parse_skills(required_skills)
     parsed_preferred_skills = _parse_skills(preferred_skills)
     normalized_role_description = role_description.strip()
+    repo = BulkATSCRUDRepository(session)
+    is_team_lead = (
+        False
+        if is_admin_user(current_user)
+        else bool(await _get_led_team_ids(current_user, session))
+    )
+    if normalized_course_id:
+        get_jd_fn = getattr(repo, "get_course_default_jd", None)
+        default_jd = (
+            await get_jd_fn(course_id=normalized_course_id)
+            if callable(get_jd_fn)
+            else None
+        )
+        if default_jd is not None:
+            if not is_team_lead or not normalized_role_description:
+                normalized_role_description = default_jd.job_description
+            default_req = getattr(default_jd, "required_skills", None) or []
+            default_pref = getattr(default_jd, "preferred_skills", None) or []
+            if not parsed_required_skills and default_req:
+                parsed_required_skills = list(default_req)
+            if not parsed_preferred_skills and default_pref:
+                parsed_preferred_skills = list(default_pref)
     _require_role_rubric(
         job_profile_id=job_profile_id,
         role_description=normalized_role_description,
@@ -811,7 +837,6 @@ async def create_batch(
         cohort_name=cohort_name,
     )
 
-    repo = BulkATSCRUDRepository(session)
     batch = await repo.create_batch(
         name=name.strip(),
         role_name=role_name.strip(),
@@ -955,6 +980,82 @@ async def list_batches(
     ]
 
 
+async def _require_batch_delete_access(
+    current_user: User, session: SQLAlchemyAsyncSession
+) -> None:
+    if is_super_admin_user(current_user) or is_admin_user(current_user):
+        return
+    led_team_ids = await _get_led_team_ids(current_user, session)
+    if not led_team_ids:
+        raise HTTPException(
+            status_code=fastapi.status.HTTP_403_FORBIDDEN,
+            detail="Only Super Admin, Admin, or Team Lead can delete or restore screening runs.",
+        )
+
+
+@router.get("/batches/trash")
+async def list_deleted_batches(
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+    limit: int = 50,
+    offset: int = 0,
+):
+    await _require_batch_delete_access(current_user, session)
+    repo = BulkATSCRUDRepository(session)
+    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    is_restricted = bool(allowed_course_ids or allowed_cohort_ids)
+    can_view_all = is_admin_user(current_user) or (
+        not is_restricted
+        and normalize_role(
+            getattr(current_user, "_token_role", "") or getattr(current_user, "role", "")
+        )
+        in _CROSS_BATCH_VIEW_ROLES
+    )
+    try:
+        batches = await repo.list_batches(
+            visible_to=None if (can_view_all or is_restricted) else current_user.id,
+            allowed_course_ids=allowed_course_ids or None,
+            allowed_cohort_ids=allowed_cohort_ids or None,
+            deleted_only=True,
+            limit=min(limit, 100),
+            offset=max(offset, 0),
+        )
+        resolved_names = await _resolve_course_cohort_names_bulk(
+            session,
+            [(b.course_id, b.cohort_id, b.course_name, b.cohort_name) for b in batches],
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to list deleted batches")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to load deleted screenings: {exc}",
+        ) from exc
+    items = []
+    for b, (c_name, co_name) in zip(batches, resolved_names):
+        items.append(
+            {
+                "id": b.id,
+                "name": b.name,
+                "roleName": b.role_name,
+                "status": b.status,
+                "createdAt": b.created_at.isoformat() if b.created_at else None,
+                "deletedAt": b.deleted_at.isoformat() if b.deleted_at else None,
+                "createdBy": {
+                    "id": b.created_by,
+                    "name": b.creator_name,
+                    "email": b.creator_email,
+                },
+                "courseId": b.course_id,
+                "courseName": c_name,
+                "cohortId": b.cohort_id,
+                "cohortName": co_name,
+            }
+        )
+    return items
+
+
 @router.get("/batches/{batch_id}")
 async def get_batch(
     batch_id: int,
@@ -965,6 +1066,11 @@ async def get_batch(
     batch = await _get_authorized_batch(
         repo, batch_id=batch_id, current_user=current_user
     )
+    if getattr(batch, "deleted_at", None) is not None:
+        raise HTTPException(
+            status_code=404,
+            detail="This screening run is in Deleted screenings. Restore it to open.",
+        )
     await repo.refresh_batch_status(batch_id)
 
     total = await repo.count_candidates(batch_id=batch_id)
@@ -1018,13 +1124,37 @@ async def get_batch(
 @router.delete("/batches/{batch_id}", status_code=204)
 async def delete_batch(
     batch_id: int,
+    hard: bool = False,
     current_user: User = Depends(get_current_bulk_ats_user),
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
+    await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
     batch = await _get_authorized_batch(
         repo, batch_id=batch_id, current_user=current_user
     )
+    if not hard:
+        if getattr(batch, "deleted_at", None) is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="This screening run is already in Deleted screenings.",
+            )
+        try:
+            await repo.soft_delete_batch(batch, deleted_by=current_user.id)
+            await repo.record_audit(
+                action="batch_soft_deleted",
+                actor_id=current_user.id,
+                batch_id=batch.id,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to soft-delete batch %s", batch_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to move screening run to Deleted screenings: {exc}",
+            ) from exc
+        return
     candidates = await repo.list_candidates(
         batch_id=batch_id, limit=1000, sort="created"
     )
@@ -1043,6 +1173,40 @@ async def delete_batch(
         metadata={"storedResumesDeleted": deletion["deleted"]},
     )
     await repo.delete_batch(batch)
+
+
+@router.post("/batches/{batch_id}/restore")
+async def restore_batch(
+    batch_id: int,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    await _require_batch_delete_access(current_user, session)
+    repo = BulkATSCRUDRepository(session)
+    batch = await _get_authorized_batch(
+        repo, batch_id=batch_id, current_user=current_user
+    )
+    if getattr(batch, "deleted_at", None) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="This screening run is not deleted.",
+        )
+    try:
+        restored = await repo.restore_batch(batch)
+        await repo.record_audit(
+            action="batch_restored",
+            actor_id=current_user.id,
+            batch_id=batch.id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to restore batch %s", batch_id)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to restore screening run: {exc}",
+        ) from exc
+    return {"restored": True, "batchId": restored.id}
 
 
 @router.post("/batches/{batch_id}/resumes", status_code=202)
@@ -2574,3 +2738,451 @@ async def set_bulk_ats_staff_role(
         cohort_ids=normalized_cohort_ids,
     )
     return _serialize_bulk_ats_staff(user)
+
+
+class UpsertCourseDefaultJDBody(pydantic.BaseModel):
+    course_name: str | None = pydantic.Field(
+        default=None,
+        max_length=200,
+        validation_alias=pydantic.AliasChoices("courseName", "course_name"),
+    )
+    job_description: str = pydantic.Field(
+        ...,
+        min_length=50,
+        max_length=12000,
+        validation_alias=pydantic.AliasChoices("jobDescription", "job_description"),
+    )
+    filename: str | None = pydantic.Field(default=None, max_length=255)
+    required_skills: list[str] | str | None = pydantic.Field(
+        default=None,
+        validation_alias=pydantic.AliasChoices("requiredSkills", "required_skills"),
+    )
+    preferred_skills: list[str] | str | None = pydantic.Field(
+        default=None,
+        validation_alias=pydantic.AliasChoices("preferredSkills", "preferred_skills"),
+    )
+
+
+class CreateCourseJDChangeRequestBody(pydantic.BaseModel):
+    course_name: str | None = pydantic.Field(
+        default=None,
+        max_length=200,
+        validation_alias=pydantic.AliasChoices("courseName", "course_name"),
+    )
+    reason: str = pydantic.Field(..., min_length=5, max_length=1000)
+    proposed_description: str | None = pydantic.Field(
+        default=None,
+        max_length=12000,
+        validation_alias=pydantic.AliasChoices(
+            "proposedDescription", "proposed_description"
+        ),
+    )
+
+
+class ResolveCourseJDChangeRequestBody(pydantic.BaseModel):
+    status: Literal["access_granted", "approved", "rejected"]
+    resolution_note: str | None = pydantic.Field(
+        default=None,
+        max_length=1000,
+        validation_alias=pydantic.AliasChoices("resolutionNote", "resolution_note"),
+    )
+
+
+def _serialize_course_default_jd(record: BulkATSCourseDefaultJD) -> dict:
+    return {
+        "courseId": record.course_id,
+        "courseName": record.course_name,
+        "jobDescription": record.job_description,
+        "filename": record.filename,
+        "requiredSkills": list(getattr(record, "required_skills", None) or []),
+        "preferredSkills": list(getattr(record, "preferred_skills", None) or []),
+        "updatedByName": record.updated_by_name,
+        "updatedByEmail": record.updated_by_email,
+        "updatedAt": record.updated_at.isoformat() if record.updated_at else None,
+    }
+
+
+def _serialize_course_jd_request(record: BulkATSCourseJDChangeRequest) -> dict:
+    return {
+        "id": str(record.id),
+        "courseId": record.course_id,
+        "courseName": record.course_name,
+        "requestedByName": record.requested_by_name,
+        "requestedByEmail": record.requested_by_email,
+        "reason": record.reason,
+        "proposedDescription": record.proposed_description,
+        "status": record.status,
+        "createdAt": record.created_at.isoformat() if record.created_at else None,
+        "resolvedAt": record.resolved_at.isoformat() if record.resolved_at else None,
+        "resolvedByName": record.resolved_by_name,
+        "resolutionNote": record.resolution_note,
+    }
+
+
+async def _require_team_lead_for_jd(
+    current_user: User, session: SQLAlchemyAsyncSession
+) -> None:
+    if is_super_admin_user(current_user):
+        return
+    if is_admin_user(current_user):
+        raise HTTPException(
+            status_code=fastapi.status.HTTP_403_FORBIDDEN,
+            detail="Only a Super Admin or Team Lead can upload or edit default course job descriptions.",
+        )
+    led_team_ids = await _get_led_team_ids(current_user, session)
+    if not led_team_ids:
+        raise HTTPException(
+            status_code=fastapi.status.HTTP_403_FORBIDDEN,
+            detail="Only a Super Admin or Team Lead can upload or edit default course job descriptions.",
+        )
+
+
+async def _is_team_lead_for_jd(
+    current_user: User, session: SQLAlchemyAsyncSession
+) -> bool:
+    if is_super_admin_user(current_user):
+        return True
+    if is_admin_user(current_user):
+        return False
+    return bool(await _get_led_team_ids(current_user, session))
+
+
+async def _emit_jd_notifications(
+    session: SQLAlchemyAsyncSession,
+    *,
+    recipient_ids: set[int],
+    kind: str,
+    title: str,
+    body: str,
+    course_id: str,
+) -> None:
+    if not recipient_ids or not hasattr(session, "add") or not hasattr(session, "commit"):
+        return
+    try:
+        for rid in recipient_ids:
+            session.add(
+                Notification(
+                    recipient_id=rid,
+                    kind=kind,
+                    title=title[:160],
+                    body=body,
+                    href="/dashboard/samvaad/opportunities?tab=courses",
+                    related_type="bulk_ats_course_jd",
+                    metadata={"course_id": str(course_id)},
+                )
+            )
+        await session.commit()
+    except Exception:
+        logger.exception("Failed to create JD notification (%s)", kind)
+
+
+async def _get_team_lead_recipient_ids(
+    session: SQLAlchemyAsyncSession, *, exclude_user_id: int | None
+) -> set[int]:
+    if not hasattr(session, "execute"):
+        return set()
+    from src.models.db.team_member import TeamMember
+
+    result = await session.execute(
+        sa.select(TeamMember.user_id, TeamMember.access_role).where(
+            TeamMember.status == "active",
+            TeamMember.user_id.is_not(None),
+        )
+    )
+    rows = result.all() if hasattr(result, "all") else []
+    if not isinstance(rows, (list, tuple)):
+        return set()
+    ids: set[int] = set()
+    for uid, access_role in rows:
+        if uid and uid != exclude_user_id and normalize_role(access_role or "") in {
+            "lead",
+            "team lead",
+            "manager",
+        }:
+            ids.add(int(uid))
+    return ids
+
+
+async def _get_course_member_recipient_ids(
+    session: SQLAlchemyAsyncSession,
+    *,
+    course_id: str,
+    exclude_user_id: int | None,
+) -> set[int]:
+    if not hasattr(session, "execute"):
+        return set()
+    from src.models.db.team_member import TeamMember
+
+    ids: set[int] = set()
+    norm_course = str(course_id)
+
+    user_res = await session.execute(
+        sa.select(User.id, User.bulk_ats_course_ids, User.role)
+    )
+    user_rows = user_res.all() if hasattr(user_res, "all") else []
+    if isinstance(user_rows, (list, tuple)):
+        for uid, course_ids, role in user_rows:
+            if not uid or uid == exclude_user_id:
+                continue
+            if isinstance(course_ids, list) and norm_course in [
+                str(c) for c in course_ids
+            ]:
+                ids.add(int(uid))
+            elif role in {"program_staff", "placement_staff", "recruiter"} and not course_ids:
+                ids.add(int(uid))
+
+    tm_res = await session.execute(
+        sa.select(TeamMember.user_id, TeamMember.course_ids).where(
+            TeamMember.status == "active",
+            TeamMember.user_id.is_not(None),
+        )
+    )
+    tm_rows = tm_res.all() if hasattr(tm_res, "all") else []
+    if isinstance(tm_rows, (list, tuple)):
+        for uid, course_ids in tm_rows:
+            if not uid or uid == exclude_user_id:
+                continue
+            if isinstance(course_ids, list) and norm_course in [
+                str(c) for c in course_ids
+            ]:
+                ids.add(int(uid))
+
+    return ids
+
+
+@router.get("/course-descriptions")
+async def list_course_default_descriptions(
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    allowed_course_ids, _ = _user_bulk_ats_scope(current_user)
+    repo = BulkATSCRUDRepository(session)
+    records = await repo.list_course_default_jds(
+        course_ids=allowed_course_ids or None
+    )
+    return [_serialize_course_default_jd(r) for r in records]
+
+
+@router.put("/courses/{course_id}/default-description")
+async def upsert_course_default_description(
+    course_id: str,
+    payload: UpsertCourseDefaultJDBody,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    normalized_course_id = _normalize_course_id(course_id)
+    if not normalized_course_id:
+        raise HTTPException(status_code=400, detail="course_id is required")
+    allowed_course_ids, _ = _user_bulk_ats_scope(current_user)
+    if allowed_course_ids and normalized_course_id not in allowed_course_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Selected course is outside your assigned course scope.",
+        )
+    repo = BulkATSCRUDRepository(session)
+    is_team_lead = await _is_team_lead_for_jd(current_user, session)
+    active_grant = None
+    if not is_team_lead:
+        get_grant_fn = getattr(repo, "get_active_granted_jd_request", None)
+        active_grant = (
+            await get_grant_fn(
+                course_id=normalized_course_id, user_id=current_user.id
+            )
+            if callable(get_grant_fn)
+            else None
+        )
+        if active_grant is None:
+            raise HTTPException(
+                status_code=fastapi.status.HTTP_403_FORBIDDEN,
+                detail="Only a Team Lead (or a member granted one-time edit access) can update this job description.",
+            )
+    cleaned_jd = payload.job_description.strip()
+    if len(cleaned_jd) < 50:
+        raise HTTPException(
+            status_code=400,
+            detail="Job description must be at least 50 characters.",
+        )
+    def _normalize_skill_list(raw: list[str] | str | None) -> list[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return _parse_skills(raw)
+        return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+
+    record = await repo.upsert_course_default_jd(
+        course_id=normalized_course_id,
+        course_name=payload.course_name.strip() if payload.course_name else None,
+        job_description=cleaned_jd,
+        filename=payload.filename.strip() if payload.filename else None,
+        required_skills=_normalize_skill_list(payload.required_skills),
+        preferred_skills=_normalize_skill_list(payload.preferred_skills),
+        updated_by=current_user.id,
+        updated_by_name=current_user.name or current_user.email,
+        updated_by_email=current_user.email,
+    )
+    if active_grant is not None:
+        resolve_fn = getattr(repo, "resolve_course_jd_request", None)
+        if callable(resolve_fn):
+            await resolve_fn(
+                record=active_grant,
+                status="approved",
+                resolved_by=getattr(active_grant, "resolved_by", None),
+                resolved_by_name=getattr(active_grant, "resolved_by_name", None),
+                resolution_note="Updated using one-time edit access",
+            )
+    course_label = (
+        record.course_name or payload.course_name or f"Course #{normalized_course_id}"
+    )
+    actor_name = current_user.name or current_user.email or "Team member"
+    member_ids = await _get_course_member_recipient_ids(
+        session, course_id=normalized_course_id, exclude_user_id=current_user.id
+    )
+    await _emit_jd_notifications(
+        session,
+        recipient_ids=member_ids,
+        kind="bulk_ats_jd_updated",
+        title=f"{course_label} job description updated",
+        body=f"{actor_name} updated the default job description for {course_label}.",
+        course_id=normalized_course_id,
+    )
+    return _serialize_course_default_jd(record)
+
+
+@router.get("/course-descriptions/requests")
+async def list_course_jd_change_requests(
+    course_id: Optional[str] = None,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    allowed_course_ids, _ = _user_bulk_ats_scope(current_user)
+    normalized_course_id = _normalize_course_id(course_id)
+    if (
+        normalized_course_id
+        and allowed_course_ids
+        and normalized_course_id not in allowed_course_ids
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Selected course is outside your assigned course scope.",
+        )
+    repo = BulkATSCRUDRepository(session)
+    records = await repo.list_course_jd_requests(
+        course_id=normalized_course_id,
+        course_ids=allowed_course_ids or None,
+    )
+    return [_serialize_course_jd_request(r) for r in records]
+
+
+@router.post("/courses/{course_id}/description-requests", status_code=201)
+async def create_course_jd_change_request(
+    course_id: str,
+    payload: CreateCourseJDChangeRequestBody,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    normalized_course_id = _normalize_course_id(course_id)
+    if not normalized_course_id:
+        raise HTTPException(status_code=400, detail="course_id is required")
+    allowed_course_ids, _ = _user_bulk_ats_scope(current_user)
+    if allowed_course_ids and normalized_course_id not in allowed_course_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="Selected course is outside your assigned course scope.",
+        )
+    cleaned_reason = payload.reason.strip()
+    if len(cleaned_reason) < 5:
+        raise HTTPException(
+            status_code=400, detail="Please provide a brief reason (5+ chars)."
+        )
+    repo = BulkATSCRUDRepository(session)
+    record = await repo.create_course_jd_request(
+        course_id=normalized_course_id,
+        course_name=payload.course_name.strip() if payload.course_name else None,
+        requested_by=current_user.id,
+        requested_by_name=current_user.name or current_user.email or "Program Team Member",
+        requested_by_email=current_user.email or "",
+        reason=cleaned_reason,
+        proposed_description=(
+            payload.proposed_description.strip()
+            if payload.proposed_description and payload.proposed_description.strip()
+            else None
+        ),
+    )
+    course_label = (
+        record.course_name or payload.course_name or f"Course #{normalized_course_id}"
+    )
+    lead_ids = await _get_team_lead_recipient_ids(
+        session, exclude_user_id=current_user.id
+    )
+    await _emit_jd_notifications(
+        session,
+        recipient_ids=lead_ids,
+        kind="bulk_ats_jd_change_request",
+        title=f"JD edit requested for {course_label}",
+        body=f"{record.requested_by_name} requested access to update the job description: {cleaned_reason}",
+        course_id=normalized_course_id,
+    )
+    if getattr(current_user, "id", None):
+        await _emit_jd_notifications(
+            session,
+            recipient_ids={int(current_user.id)},
+            kind="bulk_ats_jd_request_submitted",
+            title=f"JD request sent for {course_label} (Pending)",
+            body=f"Your request is pending Team Lead review: {cleaned_reason}",
+            course_id=normalized_course_id,
+        )
+    return _serialize_course_jd_request(record)
+
+
+@router.patch("/description-requests/{request_id}")
+async def resolve_course_jd_change_request(
+    request_id: int,
+    payload: ResolveCourseJDChangeRequestBody,
+    current_user: User = Depends(get_current_bulk_ats_user),
+    session: SQLAlchemyAsyncSession = Depends(get_async_session),
+):
+    await _require_team_lead_for_jd(current_user, session)
+    repo = BulkATSCRUDRepository(session)
+    record = await repo.get_course_jd_request(request_id=request_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="JD change request not found")
+    updated = await repo.resolve_course_jd_request(
+        record=record,
+        status=payload.status,
+        resolved_by=current_user.id,
+        resolved_by_name=current_user.name or current_user.email or "Team Lead",
+        resolution_note=(
+            payload.resolution_note.strip() if payload.resolution_note else None
+        ),
+    )
+    if getattr(record, "requested_by", None):
+        course_label = record.course_name or f"Course #{record.course_id}"
+        lead_name = current_user.name or current_user.email or "Team Lead"
+        if payload.status == "access_granted":
+            await _emit_jd_notifications(
+                session,
+                recipient_ids={int(record.requested_by)},
+                kind="bulk_ats_jd_access_granted",
+                title=f"You got access to update {course_label} JD",
+                body=f"{lead_name} granted you one-time access to update the job description for {course_label}.",
+                course_id=record.course_id,
+            )
+        elif payload.status == "approved":
+            await _emit_jd_notifications(
+                session,
+                recipient_ids={int(record.requested_by)},
+                kind="bulk_ats_jd_request_approved",
+                title=f"JD request approved for {course_label}",
+                body=f"{lead_name} approved your job description change request for {course_label}.",
+                course_id=record.course_id,
+            )
+        elif payload.status == "rejected":
+            await _emit_jd_notifications(
+                session,
+                recipient_ids={int(record.requested_by)},
+                kind="bulk_ats_jd_request_rejected",
+                title=f"JD request rejected for {course_label}",
+                body=f"{lead_name} rejected your job description change request for {course_label}.",
+                course_id=record.course_id,
+            )
+    return _serialize_course_jd_request(updated)

@@ -11,6 +11,8 @@ from src.models.db.bulk_ats import (
     BulkATSBatch,
     BulkATSCandidate,
     BulkATSAuditEvent,
+    BulkATSCourseDefaultJD,
+    BulkATSCourseJDChangeRequest,
     BulkATSDriveCredential,
 )
 
@@ -150,11 +152,17 @@ class BulkATSCRUDRepository:
         cohort_id: int | None = None,
         allowed_course_ids: list[str] | None = None,
         allowed_cohort_ids: list[int] | None = None,
+        deleted_only: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[BulkATSBatch]:
         query = (
             select(BulkATSBatch)
+            .where(
+                BulkATSBatch.deleted_at.is_not(None)
+                if deleted_only
+                else BulkATSBatch.deleted_at.is_(None)
+            )
             .order_by(BulkATSBatch.created_at.desc())
             .limit(limit)
             .offset(offset)
@@ -166,7 +174,18 @@ class BulkATSCRUDRepository:
         if cohort_id is not None:
             query = query.where(BulkATSBatch.cohort_id == cohort_id)
         if allowed_cohort_ids:
-            query = query.where(BulkATSBatch.cohort_id.in_(allowed_cohort_ids))
+            if allowed_course_ids:
+                query = query.where(
+                    or_(
+                        BulkATSBatch.cohort_id.in_(allowed_cohort_ids),
+                        (
+                            BulkATSBatch.cohort_id.is_(None)
+                            & BulkATSBatch.course_id.in_(allowed_course_ids)
+                        ),
+                    )
+                )
+            else:
+                query = query.where(BulkATSBatch.cohort_id.in_(allowed_cohort_ids))
         elif allowed_course_ids:
             query = query.where(BulkATSBatch.course_id.in_(allowed_course_ids))
         if visible_to is not None:
@@ -181,6 +200,22 @@ class BulkATSCRUDRepository:
             )
         result = await self.session.execute(query)
         return list(result.scalars().all())
+
+    async def soft_delete_batch(
+        self, batch: BulkATSBatch, *, deleted_by: int | None
+    ) -> BulkATSBatch:
+        batch.deleted_at = datetime.datetime.now(datetime.timezone.utc)
+        batch.deleted_by = deleted_by
+        await self.session.commit()
+        await self.session.refresh(batch)
+        return batch
+
+    async def restore_batch(self, batch: BulkATSBatch) -> BulkATSBatch:
+        batch.deleted_at = None
+        batch.deleted_by = None
+        await self.session.commit()
+        await self.session.refresh(batch)
+        return batch
 
     async def list_expired_batches(
         self, *, now: datetime.datetime, limit: int = 50
@@ -684,3 +719,148 @@ class BulkATSCRUDRepository:
         await self.session.delete(credential)
         await self.session.commit()
         return True
+
+    # -- Per-course Default JDs & Change Requests ------------------------
+
+    async def list_course_default_jds(
+        self, *, course_ids: list[str] | None = None
+    ) -> list[BulkATSCourseDefaultJD]:
+        stmt = select(BulkATSCourseDefaultJD).order_by(
+            BulkATSCourseDefaultJD.updated_at.desc()
+        )
+        if course_ids:
+            stmt = stmt.where(BulkATSCourseDefaultJD.course_id.in_(course_ids))
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_course_default_jd(
+        self, *, course_id: str
+    ) -> BulkATSCourseDefaultJD | None:
+        result = await self.session.execute(
+            select(BulkATSCourseDefaultJD).where(
+                BulkATSCourseDefaultJD.course_id == str(course_id)
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def upsert_course_default_jd(
+        self,
+        *,
+        course_id: str,
+        course_name: str | None,
+        job_description: str,
+        filename: str | None,
+        required_skills: list[str] | None = None,
+        preferred_skills: list[str] | None = None,
+        updated_by: int | None,
+        updated_by_name: str | None,
+        updated_by_email: str | None,
+    ) -> BulkATSCourseDefaultJD:
+        record = await self.get_course_default_jd(course_id=course_id)
+        if record is None:
+            record = BulkATSCourseDefaultJD(course_id=str(course_id))
+            self.session.add(record)
+        if course_name is not None:
+            record.course_name = course_name
+        record.job_description = job_description
+        record.filename = filename
+        if required_skills is not None:
+            record.required_skills = required_skills
+        if preferred_skills is not None:
+            record.preferred_skills = preferred_skills
+        record.updated_by = updated_by
+        record.updated_by_name = updated_by_name
+        record.updated_by_email = updated_by_email
+        record.updated_at = datetime.datetime.now(datetime.timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def list_course_jd_requests(
+        self,
+        *,
+        course_id: str | None = None,
+        course_ids: list[str] | None = None,
+    ) -> list[BulkATSCourseJDChangeRequest]:
+        stmt = select(BulkATSCourseJDChangeRequest).order_by(
+            BulkATSCourseJDChangeRequest.created_at.desc()
+        )
+        if course_id:
+            stmt = stmt.where(
+                BulkATSCourseJDChangeRequest.course_id == str(course_id)
+            )
+        elif course_ids:
+            stmt = stmt.where(
+                BulkATSCourseJDChangeRequest.course_id.in_(course_ids)
+            )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_course_jd_request(
+        self, *, request_id: int
+    ) -> BulkATSCourseJDChangeRequest | None:
+        result = await self.session.execute(
+            select(BulkATSCourseJDChangeRequest).where(
+                BulkATSCourseJDChangeRequest.id == request_id
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_active_granted_jd_request(
+        self, *, course_id: str, user_id: int
+    ) -> BulkATSCourseJDChangeRequest | None:
+        result = await self.session.execute(
+            select(BulkATSCourseJDChangeRequest)
+            .where(
+                BulkATSCourseJDChangeRequest.course_id == str(course_id),
+                BulkATSCourseJDChangeRequest.requested_by == user_id,
+                BulkATSCourseJDChangeRequest.status == "access_granted",
+            )
+            .order_by(BulkATSCourseJDChangeRequest.resolved_at.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    async def create_course_jd_request(
+        self,
+        *,
+        course_id: str,
+        course_name: str | None,
+        requested_by: int | None,
+        requested_by_name: str,
+        requested_by_email: str,
+        reason: str,
+        proposed_description: str | None,
+    ) -> BulkATSCourseJDChangeRequest:
+        record = BulkATSCourseJDChangeRequest(
+            course_id=str(course_id),
+            course_name=course_name,
+            requested_by=requested_by,
+            requested_by_name=requested_by_name,
+            requested_by_email=requested_by_email,
+            reason=reason,
+            proposed_description=proposed_description,
+            status="pending",
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def resolve_course_jd_request(
+        self,
+        *,
+        record: BulkATSCourseJDChangeRequest,
+        status: str,
+        resolved_by: int | None,
+        resolved_by_name: str | None,
+        resolution_note: str | None,
+    ) -> BulkATSCourseJDChangeRequest:
+        record.status = status
+        record.resolved_by = resolved_by
+        record.resolved_by_name = resolved_by_name
+        record.resolution_note = resolution_note
+        record.resolved_at = datetime.datetime.now(datetime.timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
