@@ -48,6 +48,7 @@ from src.services.result_release import (
     current_scores,
     withheld,
 )
+from src.services.barabari_integration import enqueue_ai_interview_score
 
 router = fastapi.APIRouter(prefix="/v2/assessment-records", tags=["assessment-records"])
 
@@ -520,4 +521,11 @@ async def correct_ai_score(
         {"version": version + 1, "from": before, "to": {"knowledge": knowledge, "speech": body.speech}},
     )
     await session.commit()
+    await enqueue_ai_interview_score(
+        session,
+        interview,
+        summary.report_json,
+        student_unique_id=getattr(row[1], "student_id", None),
+        request_id=f"assessment-{interview.id}-v{version + 1}",
+    )
     return {"id": interview.id, "version": version + 1}

@@ -20,6 +20,7 @@ from src.repository.crud.interview import InterviewCRUDRepository
 from src.repository.crud.question import QuestionAttemptCRUDRepository
 from src.repository.crud.summary_report import SummaryReportCRUDRepository
 from src.services import notifications
+from src.services.barabari_integration import enqueue_ai_interview_score
 from src.services.analysis import analysis_service
 from src.services.analytics_events import track_analytics_event
 from src.services.result_release import held_report, withheld
@@ -182,6 +183,13 @@ async def generate_summary_report_v2(
                 f"/report-summary?interviewId={interview.id}", ("interview", interview.id),
             )
         await session.commit()
+        await enqueue_ai_interview_score(
+            session,
+            interview,
+            result,
+            student_unique_id=getattr(current_user, "student_id", None),
+            request_id=f"assessment-{interview.id}",
+        )
         logger.info(
             "Summary report persisted | Interview=%s | Time=%.2fs",
             interview.id,

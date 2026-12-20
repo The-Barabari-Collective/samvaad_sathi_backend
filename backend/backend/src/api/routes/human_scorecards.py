@@ -24,6 +24,7 @@ from src.models.db.human_interview import HumanInterview
 from src.models.db.human_scorecard import HumanScorecard
 from src.models.db.user import User
 from src.services import human_interviews as service
+from src.services.barabari_integration import enqueue_human_interview_score
 from src.services.feature_access import permits
 
 router = fastapi.APIRouter(prefix="/v2/human-interviews", tags=["human-scorecards"])
@@ -421,6 +422,12 @@ async def release(
     await notifications.human_event(session, row, "result")
     await session.commit()
     await session.refresh(card)
+    await enqueue_human_interview_score(
+        session,
+        row,
+        card,
+        request_id=f"human-{row.id}",
+    )
     return view(card, row, user)
 
 
