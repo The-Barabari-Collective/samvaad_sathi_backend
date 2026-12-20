@@ -523,6 +523,33 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         await self.async_session.refresh(attempt)
         return attempt
 
+    async def get_latest_attempt_for_student_unit(
+        self, student_id: int, unit_id: int
+    ) -> tuple[
+        CommunicationAssessmentAttempt,
+        list[CommunicationCriterionResult],
+        bool,
+    ] | None:
+        if not hasattr(self.async_session, "execute"):
+            return None
+        attempt = (
+            await self.async_session.execute(
+                sa.select(CommunicationAssessmentAttempt)
+                .where(
+                    CommunicationAssessmentAttempt.student_id == student_id,
+                    CommunicationAssessmentAttempt.unit_id == unit_id,
+                    CommunicationAssessmentAttempt.status.in_(
+                        ("submitted", "processing", "scored", "failed")
+                    ),
+                )
+                .order_by(CommunicationAssessmentAttempt.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if attempt is None:
+            return None
+        return await self.get_attempt_for_student(attempt.id, student_id)
+
     async def get_attempt_for_student(
         self, attempt_id: int, student_id: int
     ) -> tuple[
@@ -603,3 +630,24 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         await self.async_session.commit()
         await self.async_session.refresh(attempt)
         return attempt
+
+    async def revert_attempt_submission(
+        self,
+        attempt: CommunicationAssessmentAttempt,
+        *,
+        previous_status: str,
+        previous_duration: float | None,
+    ) -> None:
+        attempt.status = previous_status
+        attempt.duration_seconds = previous_duration
+        await self.async_session.execute(
+            sa.update(CommunicationUnitProgress)
+            .where(
+                CommunicationUnitProgress.student_id == attempt.student_id,
+                CommunicationUnitProgress.unit_id == attempt.unit_id,
+                CommunicationUnitProgress.status == "assessment_processing",
+            )
+            .values(status="in_progress")
+        )
+        await self.async_session.commit()
+        await self.async_session.refresh(attempt)

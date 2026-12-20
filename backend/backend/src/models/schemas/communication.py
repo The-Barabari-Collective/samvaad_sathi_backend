@@ -272,6 +272,7 @@ class StudentUnitDetailResponse(BaseSchemaModel):
     assessment_passed: bool
     best_score: float | None = None
     criteria: list[StudentCriterionResponse] = pydantic.Field(default_factory=list)
+    latest_attempt: "AttemptResultResponse | None" = None
 
 
 class StudentProgressUpdateRequest(BaseSchemaModel):

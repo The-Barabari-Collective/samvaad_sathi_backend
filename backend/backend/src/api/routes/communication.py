@@ -129,6 +129,9 @@ async def get_student_unit(
             detail={"code": "UNIT_LOCKED", "message": "Complete the previous unit to unlock this unit."},
         )
 
+    latest = await repo.get_latest_attempt_for_student_unit(current_user.id, unit.id)
+    latest_resp = _build_attempt_response(*latest) if latest is not None else None
+
     return StudentUnitDetailResponse(
         id=unit.id,
         position=unit.position,
@@ -154,6 +157,7 @@ async def get_student_unit(
             )
             for c in criteria
         ],
+        latest_attempt=latest_resp,
     )
 
 
@@ -212,7 +216,7 @@ async def create_assessment_attempt(
         )
 
     submission_id = str(payload.client_submission_id)
-    object_key = f"communication/{current_user.id}/unit-{unit.id}/{submission_id}.{ext}"
+    object_key = f"Samvaad-Saathi/communication/{current_user.id}/unit-{unit.id}/{submission_id}.{ext}"
     attempt = await repo.create_or_get_attempt(
         student_id=current_user.id,
         unit=unit,
@@ -254,7 +258,10 @@ async def submit_assessment_attempt(
             detail="This attempt has failed. Please start a new recording attempt.",
         )
 
-    if attempt.status != "submitted":
+    previous_status = attempt.status
+    previous_duration = attempt.duration_seconds
+    transitioned = attempt.status != "submitted"
+    if transitioned:
         attempt = await repo.mark_attempt_submitted(
             attempt, duration_seconds=payload.duration_seconds
         )
@@ -265,6 +272,12 @@ async def submit_assessment_attempt(
         _job_id=f"communication-attempt-{attempt.id}",
     )
     if job_id is None:
+        if transitioned:
+            await repo.revert_attempt_submission(
+                attempt,
+                previous_status=previous_status,
+                previous_duration=previous_duration,
+            )
         raise fastapi.HTTPException(
             status_code=503,
             detail="Evaluation queue is temporarily unavailable. Please retry submitting.",
