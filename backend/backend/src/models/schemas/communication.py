@@ -72,7 +72,7 @@ class CriterionConfigInput(BaseSchemaModel):
 
 
 class CriterionResponse(BaseSchemaModel):
-    """Persisted evaluation criterion returned by the API."""
+    """Persisted evaluation criterion returned to staff."""
 
     id: int
     criterion_key: str
@@ -83,6 +83,14 @@ class CriterionResponse(BaseSchemaModel):
     config_json: dict[str, Any]
     sort_order: int
     is_active: bool
+
+
+class StudentCriterionResponse(BaseSchemaModel):
+    """Public evaluation category summary shown to students."""
+
+    criterion_key: str
+    label: str
+    weight: float
 
 
 class UnitCriteriaUpdateRequest(BaseSchemaModel):
@@ -256,7 +264,7 @@ class StudentUnitDetailResponse(BaseSchemaModel):
     lesson_completed: bool
     assessment_passed: bool
     best_score: float | None = None
-    criteria: list[CriterionResponse] = pydantic.Field(default_factory=list)
+    criteria: list[StudentCriterionResponse] = pydantic.Field(default_factory=list)
 
 
 class StudentProgressUpdateRequest(BaseSchemaModel):

@@ -1,0 +1,286 @@
+"""Student learning, video, and audio assessment endpoints for English Communication."""
+
+from __future__ import annotations
+
+import fastapi
+
+from src.api.dependencies.auth import get_current_user
+from src.api.dependencies.repository import get_repository
+from src.models.schemas.communication import (
+    AttemptCreateRequest,
+    AttemptCreateResponse,
+    AttemptResultResponse,
+    AttemptSubmitRequest,
+    CriterionResultResponse,
+    StudentCriterionResponse,
+    StudentProgressResponse,
+    StudentProgressUpdateRequest,
+    StudentUnitDetailResponse,
+    StudentUnitSummaryResponse,
+)
+from src.repository.crud.communication import CommunicationCRUDRepository
+from src.services.communication_evaluator import create_presigned_audio_upload_url
+from src.worker.queue import enqueue_job
+
+router = fastapi.APIRouter(prefix="/v2/communication", tags=["communication"])
+
+_ALLOWED_AUDIO_TYPES = {
+    "audio/webm": "webm",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp4": "m4a",
+    "audio/ogg": "ogg",
+}
+
+
+def _build_attempt_response(attempt, results, next_unlocked: bool) -> AttemptResultResponse:
+    raw_snap = attempt.criteria_snapshot_json
+    criteria_list = (
+        raw_snap.get("criteria", []) if isinstance(raw_snap, dict) else (raw_snap or [])
+    )
+    label_by_id = {
+        int(c["id"]): str(c.get("label") or c.get("criterion_key") or "")
+        for c in criteria_list
+        if isinstance(c, dict) and "id" in c
+    }
+    return AttemptResultResponse(
+        attempt_id=attempt.id,
+        unit_id=attempt.unit_id,
+        status=attempt.status,
+        failure_code=attempt.failure_code,
+        transcript=attempt.transcript,
+        duration_seconds=attempt.duration_seconds,
+        final_score=attempt.final_score,
+        passed=attempt.passed,
+        next_unit_unlocked=next_unlocked,
+        criterion_results=[
+            CriterionResultResponse(
+                criterion_key=r.criterion_key,
+                label=label_by_id.get(r.criterion_id, r.criterion_key),
+                weight_snapshot=r.weight_snapshot,
+                score=r.score,
+                weighted_score=r.weighted_score,
+                feedback=r.feedback,
+                raw_value_json=dict(r.raw_value_json or {}),
+            )
+            for r in results
+        ],
+        created_at=attempt.created_at,
+        completed_at=attempt.completed_at,
+    )
+
+
+@router.get("/units", response_model=list[StudentUnitSummaryResponse])
+async def list_student_units(
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    rows = await repo.list_published_units_for_student(current_user.id)
+    summaries: list[StudentUnitSummaryResponse] = []
+    prev_completed = True  # Unit 1 has no prerequisite.
+
+    for unit, prog in rows:
+        if prog is not None:
+            status = prog.status
+            lesson_completed = prog.lesson_completed
+            assessment_passed = prog.assessment_passed
+            best_score = prog.best_score
+        else:
+            status = "not_started" if (unit.position == 1 or prev_completed) else "locked"
+            lesson_completed = False
+            assessment_passed = False
+            best_score = None
+
+        summaries.append(
+            StudentUnitSummaryResponse(
+                id=unit.id,
+                position=unit.position,
+                slug=unit.slug,
+                title=unit.title,
+                progress_status=status,  # type: ignore[arg-type]
+                lesson_completed=lesson_completed,
+                assessment_passed=assessment_passed,
+                best_score=best_score,
+            )
+        )
+        prev_completed = status == "completed"
+
+    return summaries
+
+
+@router.get("/units/{slug}", response_model=StudentUnitDetailResponse)
+async def get_student_unit(
+    slug: str,
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    found = await repo.get_published_unit_by_slug_for_student(current_user.id, slug)
+    if found is None:
+        raise fastapi.HTTPException(status_code=404, detail="Communication unit not found.")
+    unit, criteria, prog, unlocked = found
+    if not unlocked:
+        raise fastapi.HTTPException(
+            status_code=403,
+            detail={"code": "UNIT_LOCKED", "message": "Complete the previous unit to unlock this unit."},
+        )
+
+    return StudentUnitDetailResponse(
+        id=unit.id,
+        position=unit.position,
+        slug=unit.slug,
+        title=unit.title,
+        intro_content=unit.intro_content,
+        tips_json=list(unit.tips_json or []),
+        youtube_video_id=unit.youtube_video_id,
+        video_required=unit.video_required,
+        assessment_instructions=unit.assessment_instructions,
+        min_duration_sec=unit.min_duration_sec,
+        max_duration_sec=unit.max_duration_sec,
+        passing_percentage=unit.passing_percentage,
+        progress_status=(prog.status if prog else "not_started"),  # type: ignore[arg-type]
+        lesson_completed=prog.lesson_completed if prog else False,
+        assessment_passed=prog.assessment_passed if prog else False,
+        best_score=prog.best_score if prog else None,
+        criteria=[
+            StudentCriterionResponse(
+                criterion_key=c.criterion_key,
+                label=c.label,
+                weight=c.weight,
+            )
+            for c in criteria
+        ],
+    )
+
+
+@router.post("/units/{slug}/progress", response_model=StudentProgressResponse)
+async def update_student_progress(
+    slug: str,
+    payload: StudentProgressUpdateRequest,
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    found = await repo.get_published_unit_by_slug_for_student(current_user.id, slug)
+    if found is None:
+        raise fastapi.HTTPException(status_code=404, detail="Communication unit not found.")
+    unit, _criteria, _prog, unlocked = found
+    if not unlocked:
+        raise fastapi.HTTPException(
+            status_code=403,
+            detail={"code": "UNIT_LOCKED", "message": "Complete the previous unit first."},
+        )
+    if not payload.lesson_completed:
+        raise fastapi.HTTPException(status_code=422, detail="lesson_completed must be true.")
+
+    prog = await repo.mark_lesson_completed(current_user.id, unit)
+    return StudentProgressResponse(
+        unit_id=prog.unit_id,
+        status=prog.status,  # type: ignore[arg-type]
+        lesson_completed=prog.lesson_completed,
+        assessment_passed=prog.assessment_passed,
+        best_score=prog.best_score,
+    )
+
+
+@router.post("/units/{slug}/attempts", response_model=AttemptCreateResponse, status_code=201)
+async def create_assessment_attempt(
+    slug: str,
+    payload: AttemptCreateRequest,
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    ext = _ALLOWED_AUDIO_TYPES.get(payload.content_type.lower())
+    if not ext:
+        raise fastapi.HTTPException(status_code=422, detail="Unsupported audio content_type.")
+
+    found = await repo.get_published_unit_by_slug_for_student(current_user.id, slug)
+    if found is None:
+        raise fastapi.HTTPException(status_code=404, detail="Communication unit not found.")
+    unit, criteria, _prog, unlocked = found
+    if not unlocked:
+        raise fastapi.HTTPException(
+            status_code=403,
+            detail={"code": "UNIT_LOCKED", "message": "Complete the previous unit first."},
+        )
+
+    submission_id = str(payload.client_submission_id)
+    object_key = f"communication/{current_user.id}/unit-{unit.id}/{submission_id}.{ext}"
+    attempt = await repo.create_or_get_attempt(
+        student_id=current_user.id,
+        unit=unit,
+        criteria=criteria,
+        client_submission_id=submission_id,
+        audio_object_key=object_key,
+    )
+    upload_url = create_presigned_audio_upload_url(
+        attempt.audio_object_key or object_key, content_type=payload.content_type
+    )
+    return AttemptCreateResponse(
+        attempt_id=attempt.id,
+        status=attempt.status,  # type: ignore[arg-type]
+        audio_object_key=attempt.audio_object_key or object_key,
+        upload_url=upload_url,
+    )
+
+
+@router.post("/attempts/{attempt_id}/submit", response_model=AttemptResultResponse)
+async def submit_assessment_attempt(
+    attempt_id: int,
+    payload: AttemptSubmitRequest,
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    found = await repo.get_attempt_for_student(attempt_id, current_user.id)
+    if found is None:
+        raise fastapi.HTTPException(status_code=404, detail="Assessment attempt not found.")
+    attempt, results, next_unlocked = found
+
+    if attempt.status in {"processing", "scored"}:
+        return _build_attempt_response(attempt, results, next_unlocked)
+
+    if attempt.status == "failed":
+        raise fastapi.HTTPException(
+            status_code=409,
+            detail="This attempt has failed. Please start a new recording attempt.",
+        )
+
+    if attempt.status != "submitted":
+        attempt = await repo.mark_attempt_submitted(
+            attempt, duration_seconds=payload.duration_seconds
+        )
+
+    job_id = await enqueue_job(
+        "evaluate_communication_attempt_task",
+        attempt_id=attempt.id,
+        _job_id=f"communication-attempt-{attempt.id}",
+    )
+    if job_id is None:
+        raise fastapi.HTTPException(
+            status_code=503,
+            detail="Evaluation queue is temporarily unavailable. Please retry submitting.",
+        )
+    return _build_attempt_response(attempt, [], False)
+
+
+@router.get("/attempts/{attempt_id}", response_model=AttemptResultResponse)
+async def get_assessment_attempt(
+    attempt_id: int,
+    current_user=fastapi.Depends(get_current_user),
+    repo: CommunicationCRUDRepository = fastapi.Depends(
+        get_repository(repo_type=CommunicationCRUDRepository)
+    ),
+):
+    found = await repo.get_attempt_for_student(attempt_id, current_user.id)
+    if found is None:
+        raise fastapi.HTTPException(status_code=404, detail="Assessment attempt not found.")
+    return _build_attempt_response(*found)

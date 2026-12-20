@@ -1297,3 +1297,19 @@ async def refresh_dashboard_aggregate_task(
     from src.api.routes.analytics_v2 import refresh_dashboard_aggregate
 
     await refresh_dashboard_aggregate(key, handler_name, filters, user_id)
+
+
+async def evaluate_communication_attempt_task(ctx: dict, *, attempt_id: int) -> None:
+    """Transcribe and evaluate a student's English Communication audio submission."""
+    from src.repository.database import async_db
+    from src.services.communication_evaluator import evaluate_attempt_pipeline
+
+    job_try = int((ctx or {}).get("job_try", 1))
+    session = async_db.get_session()
+    try:
+        await evaluate_attempt_pipeline(session, attempt_id, job_try=job_try, max_tries=2)
+    except Exception:
+        await session.rollback()
+        raise
+    finally:
+        await session.close()

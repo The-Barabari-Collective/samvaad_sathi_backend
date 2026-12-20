@@ -29,6 +29,7 @@ from src.worker.tasks import (
     submit_batch_choice_task,
     submit_resume_score_task,
     synchronize_sampark_enrollments_task,
+    evaluate_communication_attempt_task,
 )
 
 configure_root_logging(_settings.LOGGING_LEVEL)
@@ -55,6 +56,7 @@ class WorkerSettings:
         generate_bulk_ats_feedback_task,
         purge_expired_bulk_ats_batches_task,
         func(refresh_dashboard_aggregate_task, max_tries=1, timeout=120),
+        func(evaluate_communication_attempt_task, max_tries=2, timeout=300),
     ]
     cron_jobs = [
         cron(dispatch_notification_deliveries_task, minute=set(range(60)), run_at_startup=False, timeout=120),
@@ -96,6 +98,7 @@ class SlowWorkerSettings:
         process_bulk_ats_candidate_task,
         generate_bulk_ats_feedback_task,
         func(refresh_dashboard_aggregate_task, max_tries=1, timeout=120),
+        func(evaluate_communication_attempt_task, max_tries=2, timeout=300),
     ]
     redis_settings = redis_settings
     max_jobs = settings.WORKER_SLOW_MAX_JOBS
