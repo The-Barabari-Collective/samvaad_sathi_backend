@@ -191,3 +191,80 @@ def test_find_conflict_handles_multiple_matching_rows():
 
     conflict = asyncio.run(repo.find_conflict(position=1, slug="who-am-i"))
     assert conflict == "A unit already exists at position 1."
+
+
+def test_create_unit_does_not_auto_seed_criteria():
+    import asyncio
+    from src.models.schemas.communication import CommunicationUnitCreateRequest
+
+    added = []
+    fake_session = SimpleNamespace(
+        add=lambda row: added.append(row),
+        flush=AsyncMock(),
+        commit=AsyncMock(),
+        refresh=AsyncMock(),
+    )
+    repo = CommunicationCRUDRepository(fake_session)  # type: ignore[arg-type]
+    payload = CommunicationUnitCreateRequest(
+        position=1,
+        slug="unit-1",
+        title="Who Am I?",
+        intro_content="Intro content",
+        tips_json=["Tip 1"],
+        assessment_instructions="Introduce yourself clearly.",
+    )
+
+    _unit, criteria = asyncio.run(repo.create_unit(payload, created_by=1))
+    assert criteria == []
+    assert len(added) == 1
+
+
+def test_rephrase_rubric_with_ai_endpoint(monkeypatch):
+    from src.api.routes import staff_communication as routes_mod
+
+    fake_out = SimpleNamespace(
+        rephrased_rubric="Score 80-100 if the student states name, background, and goals clearly."
+    )
+    monkeypatch.setattr(
+        routes_mod,
+        "structured_output",
+        AsyncMock(return_value=(fake_out, "{}", {}, "gpt-4o-mini")),
+    )
+    client = _build_test_client()
+    resp = client.post(
+        "/v2/staff/communication/rubric/rephrase",
+        json={
+            "criterionLabel": "Self-Introduction",
+            "rubricText": "check if student tells name and college clearly",
+        },
+    )
+    assert resp.status_code == 200
+    assert "rephrasedRubric" in resp.json()
+    assert "80-100" in resp.json()["rephrasedRubric"]
+
+
+def test_rephrase_rubric_handles_none_result_with_raw_fallback(monkeypatch):
+    from src.api.routes import staff_communication as routes_mod
+
+    monkeypatch.setattr(
+        routes_mod,
+        "structured_output",
+        AsyncMock(
+            return_value=(
+                None,
+                '{"scoring_instructions": "Score 80-100 for clear introduction."}',
+                {},
+                "deepseek-v4-flash",
+            )
+        ),
+    )
+    client = _build_test_client()
+    resp = client.post(
+        "/v2/staff/communication/rubric/rephrase",
+        json={
+            "criterionLabel": "Self-Introduction",
+            "rubricText": "check name and college",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["rephrasedRubric"] == "Score 80-100 for clear introduction."

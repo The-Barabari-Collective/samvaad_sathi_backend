@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fastapi
+import pydantic
 
 from src.api.dependencies.admin import get_current_creator_user
 from src.api.dependencies.repository import get_repository
@@ -12,9 +13,12 @@ from src.models.schemas.communication import (
     CommunicationUnitStaffResponse,
     CommunicationUnitUpdateRequest,
     CriterionResponse,
+    RubricRephraseRequest,
+    RubricRephraseResponse,
     UnitCriteriaUpdateRequest,
 )
 from src.repository.crud.communication import CommunicationCRUDRepository
+from src.services.llm import structured_output
 
 router = fastapi.APIRouter(
     prefix="/v2/staff/communication",
@@ -193,3 +197,64 @@ async def archive_communication_unit(
     unit, criteria = row
     archived = await repo.archive_unit(unit)
     return _to_staff_response(archived, criteria)
+
+
+class _RephrasedRubricOutput(pydantic.BaseModel):
+    rephrased_rubric: str
+
+
+@router.post("/rubric/rephrase", response_model=RubricRephraseResponse)
+async def rephrase_rubric_with_ai(
+    payload: RubricRephraseRequest,
+    current_user=fastapi.Depends(get_current_creator_user),
+):
+    del current_user
+    import json
+
+    system_prompt = (
+        "You are an expert English communication curriculum designer. "
+        "Rewrite the facilitator's rough rubric notes into clear, concise, objective scoring "
+        "instructions for an AI evaluator that scores a student's spoken transcript (0-100). "
+        "Keep it to 2-4 crisp sentences covering what earns a high score (80-100), "
+        "a passing score (60-79), and what loses points. "
+        'Return ONLY a valid JSON object with a single key "rephrased_rubric" (string).'
+    )
+    user_content = {
+        "criterion_label": payload.criterion_label,
+        "unit_title": payload.unit_title,
+        "assessment_instructions": payload.assessment_instructions,
+        "facilitator_draft_rubric": payload.rubric_text,
+    }
+    try:
+        result, raw_text, _tokens, _model = await structured_output(
+            _RephrasedRubricOutput,
+            system_prompt=system_prompt,
+            user_content=user_content,
+            temperature=0.2,
+            max_tokens=450,
+        )
+    except Exception as exc:
+        raise fastapi.HTTPException(
+            status_code=503,
+            detail="AI rubric rephrasing is temporarily unavailable.",
+        ) from exc
+
+    rephrased = result.rephrased_rubric.strip() if result else ""
+    if not rephrased and raw_text:
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict):
+                for key in ("rephrased_rubric", "scoring_instructions", "rubric", "text"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        rephrased = val.strip()
+                        break
+        except Exception:
+            pass
+
+    if not rephrased:
+        raise fastapi.HTTPException(
+            status_code=503,
+            detail="AI rubric rephrasing did not return usable text. Please try again.",
+        )
+    return RubricRephraseResponse(rephrased_rubric=rephrased)

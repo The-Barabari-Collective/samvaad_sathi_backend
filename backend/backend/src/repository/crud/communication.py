@@ -143,7 +143,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         payload: CommunicationUnitCreateRequest,
         *,
         created_by: int | None,
-        seed_unit_1_defaults: bool = True,
+        seed_unit_1_defaults: bool = False,
     ) -> tuple[CommunicationUnit, list[CommunicationUnitCriterion]]:
         unit = CommunicationUnit(
             position=payload.position,

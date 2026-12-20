@@ -63,6 +63,13 @@ class CriterionConfigInput(BaseSchemaModel):
     config_json: dict[str, Any] = pydantic.Field(default_factory=dict)
     sort_order: int = pydantic.Field(default=0, ge=0)
 
+    @pydantic.field_validator("rubric_text", mode="before")
+    @classmethod
+    def _coerce_none_rubric(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value
+
     @pydantic.field_validator("criterion_key", "label", mode="before")
     @classmethod
     def _strip_required_strings(cls, value: Any) -> Any:
@@ -332,3 +339,25 @@ class AttemptResultResponse(BaseSchemaModel):
     criterion_results: list[CriterionResultResponse] = pydantic.Field(default_factory=list)
     created_at: datetime.datetime
     completed_at: datetime.datetime | None = None
+
+
+class RubricRephraseRequest(BaseSchemaModel):
+    """Request to polish a facilitator's rough rubric notes into clear LLM scoring instructions."""
+
+    criterion_label: str = pydantic.Field(..., min_length=1, max_length=120)
+    rubric_text: str = pydantic.Field(..., min_length=3, max_length=3000)
+    unit_title: str | None = pydantic.Field(default=None, max_length=200)
+    assessment_instructions: str | None = pydantic.Field(default=None, max_length=2000)
+
+    @pydantic.field_validator("criterion_label", "rubric_text", mode="before")
+    @classmethod
+    def _strip_required(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+
+class RubricRephraseResponse(BaseSchemaModel):
+    """Rephrased rubric instructions ready for LLM evaluation."""
+
+    rephrased_rubric: str
