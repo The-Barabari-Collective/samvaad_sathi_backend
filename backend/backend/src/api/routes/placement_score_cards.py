@@ -51,30 +51,47 @@ def _iso(value: dt.datetime | None) -> str | None:
 def _extract_score_block(block: object) -> dict | None:
     if not isinstance(block, dict):
         return None
-    criteria = block.get("criteria")
+    raw_criteria = block.get("criteria") or block.get("breakdown")
+    percentage = block.get("percentage") if block.get("percentage") is not None else block.get("averagePct")
+    average = block.get("average") if block.get("average") is not None else block.get("average5pt")
+    max_average = block.get("maxAverage") if block.get("maxAverage") is not None else (5.0 if average is not None else None)
     return {
         "score": block.get("score"),
         "maxScore": block.get("maxScore"),
-        "average": block.get("average"),
-        "maxAverage": block.get("maxAverage"),
-        "percentage": block.get("percentage"),
+        "average": average,
+        "maxAverage": max_average,
+        "percentage": percentage,
         "criteria": {
             str(k): v
-            for k, v in criteria.items()
+            for k, v in raw_criteria.items()
             if isinstance(v, (int, float)) and not isinstance(v, bool)
         }
-        if isinstance(criteria, dict)
+        if isinstance(raw_criteria, dict)
         else {},
     }
+
+
+def _join_text_or_list(value: object) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, list):
+        items = [str(v).strip() for v in value if isinstance(v, str) and v.strip()]
+        return " ".join(items) if items else None
+    return None
 
 
 def _extract_student_report(report_json: dict | None) -> dict | None:
     if not isinstance(report_json, dict):
         return None
     fluency = report_json.get("speechFluencyFeedback")
+    if not isinstance(fluency, dict):
+        legacy_fluency = (report_json.get("overallFeedback") or {}).get("speechFluency")
+        fluency = legacy_fluency if isinstance(legacy_fluency, dict) else None
     rec = report_json.get("recommendedPractice")
     tip = report_json.get("finalTip")
     candidate = report_json.get("candidateInfo") or {}
+    evidence_summary = report_json.get("evidenceSummary")
+    uncertainty_notice = report_json.get("uncertaintyNotice")
     raw_summary = report_json.get("overallScoreSummary") or report_json.get("scoreSummary")
     score_summary = None
     if isinstance(raw_summary, dict):
@@ -98,29 +115,47 @@ def _extract_student_report(report_json: dict | None) -> dict | None:
         if not isinstance(q, dict):
             continue
         fb = q.get("feedback") or {}
+        if isinstance(fb, dict) and "knowledgeRelated" in fb and isinstance(fb["knowledgeRelated"], dict):
+            fb = fb["knowledgeRelated"]
+        ev = q.get("evidence") or {}
         questions.append({
             "id": q.get("id"),
             "type": q.get("type"),
             "question": q.get("question"),
-            "strengths": fb.get("strengths") if isinstance(fb, dict) else None,
-            "areasOfImprovement": fb.get("areasOfImprovement") if isinstance(fb, dict) else None,
+            "transcript": q.get("transcript"),
+            "strengths": _join_text_or_list(fb.get("strengths")) if isinstance(fb, dict) else None,
+            "areasOfImprovement": _join_text_or_list(fb.get("areasOfImprovement")) if isinstance(fb, dict) else None,
+            "evidenceStatus": ev.get("status") if isinstance(ev, dict) else None,
+            "evidenceObservation": ev.get("observation") if isinstance(ev, dict) else None,
         })
-    if not any((score_summary, fluency, rec, tip, next_steps, questions)):
+    if not any((score_summary, fluency, rec, tip, next_steps, questions, evidence_summary, uncertainty_notice)):
         return None
     return {
         "duration": candidate.get("duration") if isinstance(candidate, dict) else None,
+        "reportStatus": report_json.get("reportStatus"),
+        "uncertaintyNotice": uncertainty_notice if isinstance(uncertainty_notice, str) else None,
+        "evidenceSummary": {
+            "confidence": evidence_summary.get("confidence"),
+            "statusMessage": evidence_summary.get("statusMessage"),
+            "evaluatedAnswers": evidence_summary.get("evaluatedAnswers"),
+            "totalQuestions": evidence_summary.get("totalQuestions"),
+            "coveragePercentage": evidence_summary.get("coveragePercentage"),
+        }
+        if isinstance(evidence_summary, dict)
+        else None,
         "scoreSummary": score_summary,
         "speechFluency": {
             "ratingTitle": fluency.get("ratingTitle"),
             "ratingDescription": fluency.get("ratingDescription"),
-            "strengths": fluency.get("strengths"),
-            "areasOfImprovement": fluency.get("areasOfImprovement"),
+            "strengths": _join_text_or_list(fluency.get("strengths")),
+            "areasOfImprovement": _join_text_or_list(fluency.get("areasOfImprovement")),
         }
         if isinstance(fluency, dict)
         else None,
         "recommendedPractice": {
             "title": rec.get("title"),
             "description": rec.get("description"),
+            "reason": rec.get("reason"),
         }
         if isinstance(rec, dict)
         else None,
