@@ -215,6 +215,7 @@
  "GET /api/v2/opportunities/{opportunity_id}/selection",
  "GET /api/v2/placement/me",
  "GET /api/v2/placement/options",
+ "GET /api/v2/placement/score-cards",
  "GET /api/v2/practice-dashboard/ai-quality",
  "GET /api/v2/practice-dashboard/audit",
  "GET /api/v2/practice-dashboard/consents/me",

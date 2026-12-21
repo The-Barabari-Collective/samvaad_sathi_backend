@@ -602,6 +602,14 @@ async def record_outcome(
     if body.release:
         await notifications.human_event(session, row, "result")
     await session.commit()
+    if body.release:
+        from src.services.barabari_integration import enqueue_human_interview_score
+
+        await enqueue_human_interview_score(
+            session,
+            row,
+            request_id=f"human-{row.id}",
+        )
     no_store(response)
     return service.metadata(
         row, now, can_manage=service.permitted(user, "update"), staff=True

@@ -27,6 +27,7 @@ from src.worker.tasks import (
     refresh_dashboard_aggregate_task,
     sweep_stalled_answer_transcriptions_task,
     submit_batch_choice_task,
+    submit_interview_score_task,
     submit_resume_score_task,
     synchronize_sampark_enrollments_task,
 )
@@ -47,6 +48,7 @@ class WorkerSettings:
         # class-wide max_tries = 1 below refused every retry, so a short Sampark outage lost
         # the resume score (platform audit F17).
         func(submit_resume_score_task, max_tries=8),
+        func(submit_interview_score_task, max_tries=8),
         func(submit_batch_choice_task, max_tries=8),
         generate_questions_task,
         func(generate_summary_report_task, max_tries=8, timeout=300),
@@ -90,6 +92,7 @@ class SlowWorkerSettings:
         # Same retry budget as on the main worker: the class-wide max_tries = 1 would refuse
         # every retry, and a short Sampark outage would lose the score (platform audit F17).
         func(submit_resume_score_task, max_tries=8),
+        func(submit_interview_score_task, max_tries=8),
         func(submit_batch_choice_task, max_tries=8),
         generate_questions_task,
         func(generate_summary_report_task, max_tries=8, timeout=300),
