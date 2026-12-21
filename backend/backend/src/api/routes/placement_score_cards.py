@@ -48,6 +48,26 @@ def _iso(value: dt.datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
+def _extract_score_block(block: object) -> dict | None:
+    if not isinstance(block, dict):
+        return None
+    criteria = block.get("criteria")
+    return {
+        "score": block.get("score"),
+        "maxScore": block.get("maxScore"),
+        "average": block.get("average"),
+        "maxAverage": block.get("maxAverage"),
+        "percentage": block.get("percentage"),
+        "criteria": {
+            str(k): v
+            for k, v in criteria.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if isinstance(criteria, dict)
+        else {},
+    }
+
+
 def _extract_student_report(report_json: dict | None) -> dict | None:
     if not isinstance(report_json, dict):
         return None
@@ -55,6 +75,18 @@ def _extract_student_report(report_json: dict | None) -> dict | None:
     rec = report_json.get("recommendedPractice")
     tip = report_json.get("finalTip")
     candidate = report_json.get("candidateInfo") or {}
+    raw_summary = report_json.get("overallScoreSummary") or report_json.get("scoreSummary")
+    score_summary = None
+    if isinstance(raw_summary, dict):
+        knowledge_block = _extract_score_block(raw_summary.get("knowledgeCompetence"))
+        speech_block = _extract_score_block(
+            raw_summary.get("speechAndStructure") or raw_summary.get("speechStructure")
+        )
+        if knowledge_block or speech_block:
+            score_summary = {
+                "knowledgeCompetence": knowledge_block,
+                "speechAndStructure": speech_block,
+            }
     raw_steps = report_json.get("nextSteps") or []
     next_steps = [
         s.get("title") if isinstance(s, dict) else str(s)
@@ -73,10 +105,11 @@ def _extract_student_report(report_json: dict | None) -> dict | None:
             "strengths": fb.get("strengths") if isinstance(fb, dict) else None,
             "areasOfImprovement": fb.get("areasOfImprovement") if isinstance(fb, dict) else None,
         })
-    if not any((fluency, rec, tip, next_steps, questions)):
+    if not any((score_summary, fluency, rec, tip, next_steps, questions)):
         return None
     return {
         "duration": candidate.get("duration") if isinstance(candidate, dict) else None,
+        "scoreSummary": score_summary,
         "speechFluency": {
             "ratingTitle": fluency.get("ratingTitle"),
             "ratingDescription": fluency.get("ratingDescription"),

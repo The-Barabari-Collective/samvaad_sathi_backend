@@ -240,8 +240,18 @@ async def test_placement_score_cards_access_and_aggregation(monkeypatch):
     )
     ai_report = {
         "scoreSummary": {
-            "knowledgeCompetence": {"percentage": 84},
-            "speechAndStructure": {"percentage": 76},
+            "knowledgeCompetence": {
+                "score": 21,
+                "maxScore": 25,
+                "percentage": 84,
+                "criteria": {"accuracy": 4, "depth": 4, "relevance": 5},
+            },
+            "speechAndStructure": {
+                "score": 15,
+                "maxScore": 20,
+                "percentage": 76,
+                "criteria": {"fluency": 4, "structure": 4, "pacing": 3, "grammar": 4},
+            },
         }
     }
     human_row = SimpleNamespace(
@@ -323,6 +333,7 @@ async def test_placement_score_cards_access_and_aggregation(monkeypatch):
     assert item["bestScore"] == 77
     assert item["latestAssessment"]["overallScore"] == 80
     assert item["latestAssessment"]["level"] == "intermediate"
+    assert item["latestAssessment"]["studentReport"]["scoreSummary"]["speechAndStructure"]["criteria"]["fluency"] == 4
     assert len(item["assessments"]) == 1
     assert item["latestHuman"]["overallScore"] == 90
     assert item["latestHuman"]["result"] == "selected"
