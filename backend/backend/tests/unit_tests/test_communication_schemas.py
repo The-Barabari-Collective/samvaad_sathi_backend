@@ -11,11 +11,15 @@ from src.models.db import (
     CommunicationUnitProgress,
 )
 from src.models.schemas.communication import (
+    DEFAULT_STAR_WEIGHTS,
     CommunicationUnitCreateRequest,
     CommunicationUnitUpdateRequest,
     CriterionConfigInput,
+    CriterionResponse,
     UnitCriteriaUpdateRequest,
     extract_youtube_video_id,
+    resolve_evaluation_type,
+    resolve_evaluator_kind,
 )
 from src.repository.table import Base
 
@@ -130,3 +134,125 @@ def test_update_schema_rejects_explicit_null_for_non_nullable_fields():
     ok = CommunicationUnitUpdateRequest.model_validate({"clearVideo": True, "youtubeUrlOrId": None})
     assert ok.clear_video is True
     assert ok.youtube_url_or_id is None
+
+
+def test_resolve_evaluation_type_and_kind():
+    assert resolve_evaluation_type("llm_rubric", {}) == "llm_rubric"
+    assert resolve_evaluator_kind("llm_rubric", {}) == "rubric"
+
+    assert resolve_evaluation_type("llm_rubric", {"framework": "star"}) == "llm_star"
+    assert resolve_evaluator_kind("llm_rubric", {"framework": "star"}) == "star"
+
+    assert resolve_evaluation_type("llm_rubric", {"framework": "unknown"}) == "unsupported"
+    assert resolve_evaluation_type("formula_wpm", {}) == "formula_wpm"
+    assert resolve_evaluator_kind("formula_wpm", {}) is None
+
+
+def test_star_criterion_defaults_and_custom_weights():
+    default_star = CriterionConfigInput(
+        criterion_key="star_story",
+        label="STAR Storytelling",
+        method="llm_rubric",
+        weight=100,
+        config_json={"framework": "star"},
+    )
+    assert default_star.config_json["framework"] == "star"
+    assert default_star.config_json["framework_version"] == 1
+    assert default_star.config_json["star_weights"] == DEFAULT_STAR_WEIGHTS
+
+    custom_star = CriterionConfigInput(
+        criterion_key="star_story",
+        label="STAR Storytelling",
+        method="llm_rubric",
+        weight=100,
+        config_json={
+            "framework": "star",
+            "starWeights": {"situation": 15, "task": 20, "action": 40, "result": 25},
+        },
+    )
+    assert custom_star.config_json["star_weights"] == {
+        "situation": 15.0,
+        "task": 20.0,
+        "action": 40.0,
+        "result": 25.0,
+    }
+
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(
+            criterion_key="star_story",
+            label="STAR Storytelling",
+            method="llm_rubric",
+            weight=100,
+            config_json={
+                "framework": "star",
+                "star_weights": {"situation": 30, "task": 30, "action": 30, "result": 30},
+            },
+        )
+
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(
+            criterion_key="star_story",
+            label="STAR Storytelling",
+            method="llm_rubric",
+            weight=100,
+            config_json={"framework": "unknown_framework"},
+        )
+
+    # Zero is allowed on individual STAR attributes as long as total is 100.
+    zero_attr_star = CriterionConfigInput(
+        criterion_key="star_story",
+        label="STAR Storytelling",
+        method="llm_rubric",
+        weight=100,
+        config_json={
+            "framework": "star",
+            "star_weights": {"situation": 0, "task": 0, "action": 60, "result": 40},
+        },
+    )
+    assert zero_attr_star.config_json["star_weights"]["situation"] == 0.0
+
+    # Extra unknown keys in star_weights are forbidden.
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(
+            criterion_key="star_story",
+            label="STAR Storytelling",
+            method="llm_rubric",
+            weight=100,
+            config_json={
+                "framework": "star",
+                "star_weights": {
+                    "situation": 25,
+                    "task": 25,
+                    "action": 25,
+                    "result": 25,
+                    "extra_key": 0,
+                },
+            },
+        )
+
+    # Unsupported framework_version is rejected.
+    with pytest.raises(ValidationError):
+        CriterionConfigInput(
+            criterion_key="star_story",
+            label="STAR Storytelling",
+            method="llm_rubric",
+            weight=100,
+            config_json={"framework": "star", "framework_version": 999},
+        )
+
+
+def test_criterion_response_exposes_derived_evaluation_type():
+    resp = CriterionResponse(
+        id=1,
+        criterion_key="star_story",
+        label="STAR Storytelling",
+        method="llm_rubric",
+        weight=50.0,
+        rubric_text="",
+        config_json={"framework": "star", "star_weights": DEFAULT_STAR_WEIGHTS},
+        sort_order=1,
+        is_active=True,
+    )
+    dumped = resp.model_dump(by_alias=True)
+    assert dumped["evaluationType"] == "llm_star"
+    assert dumped["evaluatorKind"] == "star"

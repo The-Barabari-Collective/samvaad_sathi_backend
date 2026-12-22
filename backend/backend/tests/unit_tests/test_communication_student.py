@@ -21,10 +21,12 @@ from src.models.db.communication import (
     CommunicationUnitProgress,
 )
 from src.repository.crud.communication import CommunicationCRUDRepository
+from src.services import communication_evaluator as evaluator_module
 from src.services.communication_evaluator import (
     TransientEvaluationError,
     evaluate_attempt_pipeline,
     evaluate_fillers,
+    evaluate_llm_star_criterion,
     evaluate_pacing,
     evaluate_wpm,
 )
@@ -189,7 +191,16 @@ def test_evaluate_pipeline_retries_on_stt_error_then_marks_transcription_error()
         client_submission_id="sub-1",
         audio_object_key="communication/55/unit-1/sub-1.webm",
         status="submitted",
-        criteria_snapshot_json=[],
+        criteria_snapshot_json=[
+            {
+                "id": 1,
+                "criterion_key": "wpm",
+                "label": "WPM",
+                "method": "formula_wpm",
+                "weight": 100.0,
+                "config_json": {},
+            }
+        ],
         created_at=now,
     )
     unit = CommunicationUnit(
@@ -343,3 +354,351 @@ def test_evaluate_pipeline_enforces_authoritative_duration_and_lesson_completion
     assert len(crit_results) == 5
     unlocked_u2 = [x for x in session.added if isinstance(x, CommunicationUnitProgress) and x.unit_id == 2]
     assert len(unlocked_u2) == 0
+
+
+def test_evaluate_llm_star_criterion_aggregates_weighted_scores(monkeypatch):
+    fake_output = SimpleNamespace(
+        situation=SimpleNamespace(
+            score=80.0,
+            feedback="Clear context.",
+            evidence_quotes=["In my internship", "hallucinated quote never spoken"],
+        ),
+        task=SimpleNamespace(
+            score=70.0,
+            feedback="Task stated.",
+            evidence_quotes=["I had to fix latency"],
+        ),
+        action=SimpleNamespace(
+            score=90.0,
+            feedback="Strong action details.",
+            evidence_quotes=["I profiled queries", "and added indexes", "third quote dropped"],
+        ),
+        result=SimpleNamespace(
+            score=60.0,
+            feedback="Result could be quantified.",
+            evidence_quotes=["It became faster"],
+        ),
+        overall_feedback="Good STAR structure overall; quantify the final outcome.",
+    )
+    monkeypatch.setattr(
+        evaluator_module,
+        "structured_output",
+        AsyncMock(return_value=(fake_output, None, 150, "gpt-4o-mini")),
+    )
+
+    transcript = (
+        "In my internship I had to fix latency on our main API. "
+        "I profiled queries and added indexes to the database. "
+        "It became faster for all users."
+    )
+    score, raw, feedback, model_name = asyncio.run(
+        evaluate_llm_star_criterion(
+            criterion_label="STAR Storytelling",
+            rubric_text="",
+            assessment_instructions="Describe a challenge you solved.",
+            transcript=transcript,
+            delivery_stats={"word_count": 60, "duration_seconds": 30.0},
+            config_json={
+                "framework": "star",
+                "framework_version": 1,
+                "star_weights": {"situation": 10.0, "task": 20.0, "action": 40.0, "result": 30.0},
+            },
+        )
+    )
+
+    # Expected: 80*0.10 + 70*0.20 + 90*0.40 + 60*0.30 = 8 + 14 + 36 + 18 = 76.0
+    assert score == 76.0
+    assert model_name == "gpt-4o-mini"
+    assert "Good STAR structure" in feedback
+    assert raw["framework"] == "star"
+    assert raw["framework_version"] == 1
+    assert raw["prompt_version"] == "star-v1"
+    assert raw["model"] == "gpt-4o-mini"
+    assert raw["star_weights"] == {"situation": 10.0, "task": 20.0, "action": 40.0, "result": 30.0}
+    assert raw["star_breakdown"]["action"]["weighted_score"] == 36.0
+    # Unverified quote filtered out; action capped at 2 verified quotes.
+    assert raw["star_breakdown"]["situation"]["evidence_quotes"] == ["In my internship"]
+    assert raw["star_breakdown"]["action"]["evidence_quotes"] == ["I profiled queries", "and added indexes"]
+    assert raw["star_breakdown"]["result"]["evidence_quotes"] == ["It became faster"]
+
+
+def test_evaluate_llm_star_criterion_raises_transient_on_failure(monkeypatch):
+    monkeypatch.setattr(
+        evaluator_module,
+        "structured_output",
+        AsyncMock(return_value=(None, "timeout", 0, "gpt-4o-mini")),
+    )
+
+    with pytest.raises(TransientEvaluationError) as exc_info:
+        asyncio.run(
+            evaluate_llm_star_criterion(
+                criterion_label="STAR Storytelling",
+                rubric_text="",
+                assessment_instructions="Describe a challenge.",
+                transcript="Some transcript.",
+                delivery_stats={},
+                config_json={"framework": "star"},
+            )
+        )
+    assert exc_info.value.code == "LLM_UNAVAILABLE"
+
+
+def test_evaluate_pipeline_with_llm_star_criterion_and_response_mapping():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    star_cfg = {
+        "framework": "star",
+        "framework_version": 1,
+        "star_weights": {"situation": 20.0, "task": 20.0, "action": 40.0, "result": 20.0},
+    }
+    snapshot = {
+        "unit_config": {
+            "assessment_instructions": "Share a STAR story.",
+            "passing_percentage": 60.0,
+            "min_duration_sec": 15,
+            "max_duration_sec": 120,
+        },
+        "criteria": [
+            {
+                "id": 10,
+                "criterion_key": "star_story",
+                "label": "STAR Storytelling",
+                "method": "llm_rubric",
+                "weight": 100.0,
+                "rubric_text": "",
+                "config_json": star_cfg,
+            }
+        ],
+    }
+    attempt = CommunicationAssessmentAttempt(
+        id=21,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-star-1",
+        audio_object_key="communication/55/unit-1/sub-star-1.webm",
+        duration_seconds=30.0,
+        status="submitted",
+        criteria_snapshot_json=snapshot,
+        created_at=now,
+    )
+    unit1 = CommunicationUnit(
+        id=1, position=1, slug="star-unit", title="STAR Unit", passing_percentage=60.0, assessment_instructions="Share a STAR story."
+    )
+    prog1 = CommunicationUnitProgress(
+        id=101, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=True
+    )
+
+    class _FakeSession:
+        def __init__(self):
+            self.added = []
+            self.calls = 0
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: prog1, 5: None}
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    session = _FakeSession()
+    words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
+
+    async def _fake_audio(_key):
+        return b"audio"
+
+    async def _fake_stt(_bytes, _name, language="en"):
+        return {"text": "My situation was... " * 10, "words": words, "duration": 30.0}, None, 10, "whisper-1"
+
+    async def _fake_star(**kwargs):
+        assert kwargs["config_json"] == star_cfg
+        return (
+            85.0,
+            {"framework": "star", "star_weights": star_cfg["star_weights"], "star_breakdown": {}},
+            "Strong STAR response.",
+            "gpt-4o-mini",
+        )
+
+    asyncio.run(
+        evaluate_attempt_pipeline(
+            session,  # type: ignore[arg-type]
+            21,
+            audio_loader=_fake_audio,
+            transcriber=_fake_stt,
+            star_evaluator=_fake_star,
+        )
+    )
+
+    assert attempt.status == "scored"
+    assert attempt.final_score == 85.0
+    assert attempt.passed is True
+    crit_results = [x for x in session.added if isinstance(x, CommunicationCriterionResult)]
+    assert len(crit_results) == 1
+
+    resp = student_comm_module._build_attempt_response(attempt, crit_results, False)
+    dumped = resp.model_dump(by_alias=True)
+    assert dumped["criterionResults"][0]["evaluationType"] == "llm_star"
+    assert dumped["criterionResults"][0]["evaluatorKind"] == "star"
+
+
+@pytest.mark.parametrize(
+    ("criterion_entry", "expected_failure_code"),
+    [
+        (
+            {
+                "id": 10,
+                "criterion_key": "star_story",
+                "label": "STAR",
+                "method": "llm_rubric",
+                "weight": 100.0,
+                "config_json": {
+                    "framework": "star",
+                    "framework_version": 1,
+                    "star_weights": {"situation": 50, "task": 50, "action": 50, "result": 50},
+                },
+            },
+            "INVALID_CRITERION_CONFIG",
+        ),
+        (
+            {
+                "id": 10,
+                "criterion_key": "star_story",
+                "label": "STAR",
+                "method": "llm_rubric",
+                "weight": 100.0,
+                "config_json": {"framework": "star", "framework_version": 999},
+            },
+            "INVALID_CRITERION_CONFIG",
+        ),
+        (
+            {
+                "id": 10,
+                "criterion_key": "other_ai",
+                "label": "Other",
+                "method": "llm_rubric",
+                "weight": 100.0,
+                "config_json": {"framework": "prep"},
+            },
+            "UNSUPPORTED_CRITERION_METHOD",
+        ),
+        (
+            {
+                "id": 10,
+                "criterion_key": "legacy_method",
+                "label": "Unknown",
+                "method": "unknown_method",
+                "weight": 100.0,
+                "config_json": {},
+            },
+            "UNSUPPORTED_CRITERION_METHOD",
+        ),
+    ],
+)
+def test_evaluate_pipeline_fails_permanently_on_invalid_snapshot_config(
+    criterion_entry, expected_failure_code
+):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    snapshot = {
+        "unit_config": {
+            "assessment_instructions": "Share a story.",
+            "passing_percentage": 60.0,
+            "min_duration_sec": 15,
+            "max_duration_sec": 120,
+        },
+        "criteria": [criterion_entry],
+    }
+    attempt = CommunicationAssessmentAttempt(
+        id=31,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-bad-cfg",
+        audio_object_key="communication/55/unit-1/sub-bad-cfg.webm",
+        duration_seconds=30.0,
+        status="submitted",
+        criteria_snapshot_json=snapshot,
+        created_at=now,
+    )
+    unit1 = CommunicationUnit(
+        id=1, position=1, slug="star-unit", title="STAR Unit", passing_percentage=60.0, assessment_instructions="Share a story."
+    )
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: attempt}
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    session = _FakeSession()
+    audio_called = False
+    stt_called = False
+
+    async def _fake_audio(_key):
+        nonlocal audio_called
+        audio_called = True
+        return b"audio"
+
+    async def _fake_stt(_bytes, _name, language="en"):
+        nonlocal stt_called
+        stt_called = True
+        return {"text": "My situation was... ", "words": [], "duration": 30.0}, None, 10, "whisper-1"
+
+    asyncio.run(
+        evaluate_attempt_pipeline(
+            session,  # type: ignore[arg-type]
+            31,
+            audio_loader=_fake_audio,
+            transcriber=_fake_stt,
+        )
+    )
+
+    assert attempt.status == "failed"
+    assert attempt.failure_code == expected_failure_code
+    assert audio_called is False
+    assert stt_called is False
+
+
+def test_build_attempt_response_handles_missing_snapshot_metadata():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    attempt = CommunicationAssessmentAttempt(
+        id=41,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-legacy",
+        status="scored",
+        final_score=90.0,
+        passed=True,
+        criteria_snapshot_json=[],  # missing metadata
+        created_at=now,
+        completed_at=now,
+    )
+    result_row = CommunicationCriterionResult(
+        attempt_id=41,
+        criterion_id=999,
+        criterion_key="wpm",
+        weight_snapshot=15.0,
+        raw_value_json={"wpm": 130.0},
+        score=100.0,
+        weighted_score=15.0,
+        feedback="Good pace.",
+        evaluator_version="v1",
+    )
+    resp = student_comm_module._build_attempt_response(attempt, [result_row], False)
+    dumped = resp.model_dump(by_alias=True)
+    assert dumped["criterionResults"][0]["evaluationType"] is None
+    assert dumped["criterionResults"][0]["evaluatorKind"] is None

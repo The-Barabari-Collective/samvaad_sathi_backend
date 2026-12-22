@@ -17,6 +17,8 @@ from src.models.schemas.communication import (
     StudentProgressUpdateRequest,
     StudentUnitDetailResponse,
     StudentUnitSummaryResponse,
+    resolve_evaluation_type,
+    resolve_evaluator_kind,
 )
 from src.repository.crud.communication import CommunicationCRUDRepository
 from src.services.communication_evaluator import create_presigned_audio_upload_url
@@ -39,11 +41,45 @@ def _build_attempt_response(attempt, results, next_unlocked: bool) -> AttemptRes
     criteria_list = (
         raw_snap.get("criteria", []) if isinstance(raw_snap, dict) else (raw_snap or [])
     )
-    label_by_id = {
-        int(c["id"]): str(c.get("label") or c.get("criterion_key") or "")
+    meta_by_id = {
+        int(c["id"]): c
         for c in criteria_list
         if isinstance(c, dict) and "id" in c
     }
+
+    criterion_results: list[CriterionResultResponse] = []
+    for r in results:
+        meta = meta_by_id.get(r.criterion_id)
+        if isinstance(meta, dict):
+            label = str(meta.get("label") or meta.get("criterion_key") or r.criterion_key)
+            raw_method = meta.get("method")
+            cfg = meta.get("config_json") if isinstance(meta.get("config_json"), dict) else {}
+            if isinstance(raw_method, str) and raw_method:
+                resolved_type = resolve_evaluation_type(raw_method, cfg)
+                eval_type = None if resolved_type == "unsupported" else resolved_type
+                eval_kind = resolve_evaluator_kind(raw_method, cfg)
+            else:
+                eval_type = None
+                eval_kind = None
+        else:
+            label = r.criterion_key
+            eval_type = None
+            eval_kind = None
+
+        criterion_results.append(
+            CriterionResultResponse(
+                criterion_key=r.criterion_key,
+                label=label,
+                evaluation_type=eval_type,
+                evaluator_kind=eval_kind,
+                weight_snapshot=r.weight_snapshot,
+                score=r.score,
+                weighted_score=r.weighted_score,
+                feedback=r.feedback,
+                raw_value_json=dict(r.raw_value_json or {}),
+            )
+        )
+
     return AttemptResultResponse(
         attempt_id=attempt.id,
         unit_id=attempt.unit_id,
@@ -54,18 +90,7 @@ def _build_attempt_response(attempt, results, next_unlocked: bool) -> AttemptRes
         final_score=attempt.final_score,
         passed=attempt.passed,
         next_unit_unlocked=next_unlocked,
-        criterion_results=[
-            CriterionResultResponse(
-                criterion_key=r.criterion_key,
-                label=label_by_id.get(r.criterion_id, r.criterion_key),
-                weight_snapshot=r.weight_snapshot,
-                score=r.score,
-                weighted_score=r.weighted_score,
-                feedback=r.feedback,
-                raw_value_json=dict(r.raw_value_json or {}),
-            )
-            for r in results
-        ],
+        criterion_results=criterion_results,
         created_at=attempt.created_at,
         completed_at=attempt.completed_at,
     )

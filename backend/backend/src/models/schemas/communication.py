@@ -12,12 +12,82 @@ from src.models.schemas.base import BaseSchemaModel
 
 UnitStatus = Literal["draft", "published", "archived"]
 CriterionMethod = Literal["llm_rubric", "formula_wpm", "formula_pacing", "formula_filler"]
+EvaluationType = Literal[
+    "llm_rubric",
+    "llm_star",
+    "formula_wpm",
+    "formula_pacing",
+    "formula_filler",
+]
+EvaluatorKind = Literal["rubric", "star"]
 ProgressStatus = Literal[
     "locked", "not_started", "in_progress", "assessment_processing", "completed"
 ]
 AttemptStatus = Literal[
     "started", "audio_uploaded", "submitted", "processing", "scored", "failed"
 ]
+
+DEFAULT_STAR_WEIGHTS: dict[str, float] = {
+    "situation": 25.0,
+    "task": 25.0,
+    "action": 25.0,
+    "result": 25.0,
+}
+
+_LLM_FRAMEWORK_TO_EVALUATION_TYPE: dict[str, EvaluationType] = {
+    "rubric": "llm_rubric",
+    "star": "llm_star",
+}
+
+_SUPPORTED_FRAMEWORK_VERSION_ADAPTER = pydantic.TypeAdapter(Literal[1])
+
+
+def parse_star_framework_version(raw_version: Any) -> Literal[1]:
+    """Validate that the STAR framework version is supported (currently only v1)."""
+    if raw_version is None:
+        return 1
+    if isinstance(raw_version, bool):
+        raise ValueError("Unsupported STAR framework_version; only version 1 is supported.")
+    try:
+        return _SUPPORTED_FRAMEWORK_VERSION_ADAPTER.validate_python(raw_version)
+    except pydantic.ValidationError as exc:
+        raise ValueError(
+            f"Unsupported STAR framework_version '{raw_version}'; only version 1 is supported."
+        ) from exc
+
+
+def resolve_evaluator_kind(
+    method: str, config_json: dict[str, Any] | None = None
+) -> EvaluatorKind | None:
+    """Return the AI evaluator kind for llm_rubric criteria, or None for formula criteria."""
+    if method != "llm_rubric":
+        return None
+    cfg = config_json if isinstance(config_json, dict) else {}
+    raw_framework = cfg.get("framework")
+    if raw_framework is None or str(raw_framework).strip() == "":
+        return "rubric"
+    normalized = str(raw_framework).strip().lower()
+    if normalized == "rubric":
+        return "rubric"
+    if normalized == "star":
+        return "star"
+    return None
+
+
+def resolve_evaluation_type(
+    method: str, config_json: dict[str, Any] | None = None
+) -> EvaluationType | Literal["unsupported"]:
+    """Resolve the canonical evaluation type from persisted method + config_json."""
+    if method != "llm_rubric":
+        if method in ("formula_wpm", "formula_pacing", "formula_filler"):
+            return method  # type: ignore[return-value]
+        return "unsupported"
+    cfg = config_json if isinstance(config_json, dict) else {}
+    raw_framework = cfg.get("framework")
+    if raw_framework is None or str(raw_framework).strip() == "":
+        return "llm_rubric"
+    normalized = str(raw_framework).strip().lower()
+    return _LLM_FRAMEWORK_TO_EVALUATION_TYPE.get(normalized, "unsupported")
 
 _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -52,6 +122,48 @@ def extract_youtube_video_id(raw_value: str | None) -> str | None:
     return video_id
 
 
+class StarWeightsConfig(BaseSchemaModel):
+    """Internal S/T/A/R component weights (must total 100%)."""
+
+    model_config = pydantic.ConfigDict(
+        from_attributes=True,
+        validate_assignment=True,
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+    situation: float = pydantic.Field(..., ge=0, le=100)
+    task: float = pydantic.Field(..., ge=0, le=100)
+    action: float = pydantic.Field(..., ge=0, le=100)
+    result: float = pydantic.Field(..., ge=0, le=100)
+
+    @pydantic.model_validator(mode="after")
+    def _validate_total(self) -> "StarWeightsConfig":
+        total = self.situation + self.task + self.action + self.result
+        if abs(total - 100.0) > 0.01:
+            raise ValueError(
+                f"STAR component weights must total 100% (got {total:.2f}%)."
+            )
+        return self
+
+
+def parse_star_weights(
+    raw_weights: Any, *, allow_missing: bool = True
+) -> dict[str, float]:
+    """Strictly parse and validate STAR component weights."""
+    if raw_weights is None:
+        if allow_missing:
+            return dict(DEFAULT_STAR_WEIGHTS)
+        raise ValueError("STAR component weights are required.")
+    validated = StarWeightsConfig.model_validate(raw_weights)
+    return {
+        "situation": float(validated.situation),
+        "task": float(validated.task),
+        "action": float(validated.action),
+        "result": float(validated.result),
+    }
+
+
 class CriterionConfigInput(BaseSchemaModel):
     """Single evaluation criterion configured by a facilitator."""
 
@@ -77,6 +189,37 @@ class CriterionConfigInput(BaseSchemaModel):
             return value.strip()
         return value
 
+    @pydantic.model_validator(mode="after")
+    def _validate_framework_config(self) -> "CriterionConfigInput":
+        eval_type = resolve_evaluation_type(self.method, self.config_json)
+        if eval_type == "unsupported":
+            raw_framework = (
+                self.config_json.get("framework")
+                if isinstance(self.config_json, dict)
+                else None
+            )
+            raise ValueError(f"Unsupported AI evaluation framework '{raw_framework}'.")
+
+        if eval_type == "llm_star":
+            cfg = dict(self.config_json or {})
+            cfg["framework"] = "star"
+            raw_version = cfg.get("framework_version")
+            if raw_version is None and "frameworkVersion" in cfg:
+                raw_version = cfg.pop("frameworkVersion")
+            else:
+                cfg.pop("frameworkVersion", None)
+            cfg["framework_version"] = parse_star_framework_version(raw_version)
+
+            raw_weights = cfg.get("star_weights")
+            if raw_weights is None and "starWeights" in cfg:
+                raw_weights = cfg.pop("starWeights")
+            else:
+                cfg.pop("starWeights", None)
+
+            cfg["star_weights"] = parse_star_weights(raw_weights, allow_missing=True)
+            object.__setattr__(self, "config_json", cfg)
+        return self
+
 
 class CriterionResponse(BaseSchemaModel):
     """Persisted evaluation criterion returned to staff."""
@@ -85,11 +228,27 @@ class CriterionResponse(BaseSchemaModel):
     criterion_key: str
     label: str
     method: CriterionMethod
+    evaluation_type: EvaluationType | None = None
+    evaluator_kind: EvaluatorKind | None = None
     weight: float
     rubric_text: str
     config_json: dict[str, Any]
     sort_order: int
     is_active: bool
+
+    @pydantic.model_validator(mode="after")
+    def _populate_derived_evaluation_fields(self) -> "CriterionResponse":
+        if self.evaluation_type is None:
+            resolved = resolve_evaluation_type(self.method, self.config_json)
+            if resolved != "unsupported":
+                object.__setattr__(self, "evaluation_type", resolved)
+        if self.evaluator_kind is None:
+            object.__setattr__(
+                self,
+                "evaluator_kind",
+                resolve_evaluator_kind(self.method, self.config_json),
+            )
+        return self
 
 
 class StudentCriterionResponse(BaseSchemaModel):
@@ -318,6 +477,8 @@ class CriterionResultResponse(BaseSchemaModel):
 
     criterion_key: str
     label: str
+    evaluation_type: EvaluationType | None = None
+    evaluator_kind: EvaluatorKind | None = None
     weight_snapshot: float
     score: float
     weighted_score: float
