@@ -1,7 +1,7 @@
 """Create English Communication 5-table schema.
 
 Revision ID: c9d8e7f6a5b4
-Revises: d9e0f1a2b3c4, e9f8a7b6c5d4
+Revises: f1e2d3c4b5a6
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
 revision: str = "c9d8e7f6a5b4"
-down_revision: tuple[str, str] = ("d9e0f1a2b3c4", "e9f8a7b6c5d4")
+down_revision: str | None = "f1e2d3c4b5a6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
