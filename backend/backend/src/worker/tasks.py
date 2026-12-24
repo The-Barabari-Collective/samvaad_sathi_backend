@@ -15,7 +15,9 @@ from sqlalchemy import select
 
 from src.services.barabari_integration import (
     PermanentCallbackError,
+    enqueue_ai_interview_score,
     submit_batch_choice_to_sampark,
+    submit_interview_score_to_barabari,
     submit_resume_score_to_barabari,
 )
 
@@ -449,6 +451,13 @@ async def generate_summary_report_task(ctx: dict, *, interview_id: int) -> dict:
         )
         await SummaryReportCRUDRepository(session).upsert(interview_id=interview.id, report_json=result)
         await session.commit()
+        await enqueue_ai_interview_score(
+            session,
+            interview,
+            result,
+            student_unique_id=getattr(owner, "student_id", None),
+            request_id=f"assessment-{interview.id}",
+        )
         return {"status": "done", "interview_id": interview.id}
     finally:
         await session.close()
@@ -711,6 +720,44 @@ async def submit_resume_score_task(
     except PermanentCallbackError:
         # Retrying cannot fix a 4xx; log it once and stop.
         logger.exception("RequestId: %s | resume-score callback refused permanently", request_id)
+        return
+    except Exception as exc:
+        job_try = ctx.get("job_try", 1)
+        raise Retry(defer=2 * job_try) from exc
+
+
+async def submit_interview_score_task(
+    ctx: dict,
+    *,
+    student_id: str,
+    interview_id: int,
+    interview_mode: str,
+    request_id: str,
+    overall_score: int | None = None,
+    knowledge_score: int | None = None,
+    speech_score: int | None = None,
+    result: str | None = None,
+    target_role: str | None = None,
+    completed_at: str | None = None,
+    event_id: str | None = None,
+) -> None:
+    """Wraps submit_interview_score_to_barabari for arq with escalating retry delay."""
+    try:
+        await submit_interview_score_to_barabari(
+            student_id=student_id,
+            interview_id=interview_id,
+            interview_mode=interview_mode,
+            overall_score=overall_score,
+            knowledge_score=knowledge_score,
+            speech_score=speech_score,
+            result=result,
+            target_role=target_role,
+            completed_at=completed_at,
+            request_id=request_id,
+            event_id=event_id,
+        )
+    except PermanentCallbackError:
+        logger.exception("RequestId: %s | interview-score callback refused permanently", request_id)
         return
     except Exception as exc:
         job_try = ctx.get("job_try", 1)

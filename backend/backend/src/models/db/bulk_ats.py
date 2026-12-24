@@ -141,6 +141,12 @@ class BulkATSBatch(Base):  # type: ignore
     created_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
         sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    deleted_at: SQLAlchemyMapped[datetime.datetime | None] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True), nullable=True, index=True
+    )
+    deleted_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
     creator_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
         sqlalchemy.String(length=160), nullable=True
     )
@@ -509,6 +515,119 @@ class BulkATSDriveCredential(Base):  # type: ignore
         nullable=False,
         server_default=sqlalchemy_functions.now(),
         onupdate=sqlalchemy_functions.now(),
+    )
+
+    __mapper_args__ = {"eager_defaults": True}
+
+
+class BulkATSCourseDefaultJD(Base):  # type: ignore
+    """Team Lead-managed default job description per course for Bulk ATS screening."""
+
+    __tablename__ = "bulk_ats_course_default_jd"
+
+    id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(
+        primary_key=True, autoincrement="auto"
+    )
+    course_id: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=128), nullable=False, unique=True, index=True
+    )
+    course_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=200), nullable=True
+    )
+    job_description: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=False
+    )
+    filename: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=255), nullable=True
+    )
+    required_skills: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(
+        JSONB, nullable=True
+    )
+    preferred_skills: SQLAlchemyMapped[list | None] = sqlalchemy_mapped_column(
+        JSONB, nullable=True
+    )
+    updated_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    updated_by_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=160), nullable=True
+    )
+    updated_by_email: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=320), nullable=True
+    )
+    created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True),
+        nullable=False,
+        server_default=sqlalchemy_functions.now(),
+    )
+    updated_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True),
+        nullable=False,
+        server_default=sqlalchemy_functions.now(),
+        onupdate=sqlalchemy_functions.now(),
+    )
+
+    __mapper_args__ = {"eager_defaults": True}
+
+
+class BulkATSCourseJDChangeRequest(Base):  # type: ignore
+    """Program team member request asking a Team Lead to update a course's default JD."""
+
+    __tablename__ = "bulk_ats_course_jd_request"
+
+    id: SQLAlchemyMapped[int] = sqlalchemy_mapped_column(
+        primary_key=True, autoincrement="auto"
+    )
+    course_id: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=128), nullable=False, index=True
+    )
+    course_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=200), nullable=True
+    )
+    requested_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    requested_by_name: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=160), nullable=False
+    )
+    requested_by_email: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=320), nullable=False
+    )
+    reason: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=False
+    )
+    proposed_description: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
+    status: SQLAlchemyMapped[str] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=24),
+        nullable=False,
+        server_default="pending",
+        index=True,
+    )
+    resolved_by: SQLAlchemyMapped[int | None] = sqlalchemy_mapped_column(
+        sqlalchemy.ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    resolved_by_name: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.String(length=160), nullable=True
+    )
+    resolution_note: SQLAlchemyMapped[str | None] = sqlalchemy_mapped_column(
+        sqlalchemy.Text, nullable=True
+    )
+    resolved_at: SQLAlchemyMapped[datetime.datetime | None] = (
+        sqlalchemy_mapped_column(
+            sqlalchemy.DateTime(timezone=True), nullable=True
+        )
+    )
+    created_at: SQLAlchemyMapped[datetime.datetime] = sqlalchemy_mapped_column(
+        sqlalchemy.DateTime(timezone=True),
+        nullable=False,
+        server_default=sqlalchemy_functions.now(),
     )
 
     __mapper_args__ = {"eager_defaults": True}
