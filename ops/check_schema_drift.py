@@ -53,12 +53,12 @@ def main() -> int:
             missing_tables = sorted(n for n in Base.metadata.tables if n not in present)
             missing_columns = _missing_columns(inspector, Base.metadata)
             stamped = connection.execute(
-                sqlalchemy.text("SELECT version_num FROM alembic_version")
-            ).scalar_one_or_none()
+                sqlalchemy.text("SELECT version_num FROM alembic_version ORDER BY version_num")
+            ).scalars().all()
     finally:
         engine.dispose()
 
-    print(f"alembic_version : {stamped}")
+    print(f"alembic_version : {', '.join(stamped) if stamped else '(none)'}")
     print(f"tables in models: {len(Base.metadata.tables)}")
     print(f"tables present  : {len(present)}")
     print()

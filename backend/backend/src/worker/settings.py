@@ -18,6 +18,8 @@ def build_redis_settings(*, fail_fast: bool = False) -> RedisSettings:
     if fail_fast:
         result.conn_timeout = 1
         result.conn_retries = 0
+    else:
+        result.conn_timeout = 10
     return result
 
 
