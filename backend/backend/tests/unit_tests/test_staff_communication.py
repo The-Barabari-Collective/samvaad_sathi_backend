@@ -243,20 +243,18 @@ def test_rephrase_rubric_with_ai_endpoint(monkeypatch):
     assert "80-100" in resp.json()["rephrasedRubric"]
 
 
-def test_rephrase_rubric_handles_none_result_with_raw_fallback(monkeypatch):
+def test_rephrase_rubric_accepts_alternate_keys_and_returns_503_on_failure(monkeypatch):
     from src.api.routes import staff_communication as routes_mod
+
+    validated = routes_mod._RephrasedRubricOutput.model_validate(
+        {"scoring_instructions": "Score 80-100 for clear introduction."}
+    )
+    assert validated.rephrased_rubric == "Score 80-100 for clear introduction."
 
     monkeypatch.setattr(
         routes_mod,
         "structured_output",
-        AsyncMock(
-            return_value=(
-                None,
-                '{"scoring_instructions": "Score 80-100 for clear introduction."}',
-                {},
-                "deepseek-v4-flash",
-            )
-        ),
+        AsyncMock(return_value=(None, "validation error", 10, "deepseek-v4-flash")),
     )
     client = _build_test_client()
     resp = client.post(
@@ -266,5 +264,4 @@ def test_rephrase_rubric_handles_none_result_with_raw_fallback(monkeypatch):
             "rubricText": "check name and college",
         },
     )
-    assert resp.status_code == 200
-    assert resp.json()["rephrasedRubric"] == "Score 80-100 for clear introduction."
+    assert resp.status_code == 503

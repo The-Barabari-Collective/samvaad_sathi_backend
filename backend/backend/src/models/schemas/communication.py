@@ -1,6 +1,7 @@
 """Pydantic schemas for the English Communication module."""
 
 import datetime
+import math
 import re
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -164,6 +165,16 @@ def parse_star_weights(
     }
 
 
+def _parse_positive_number(raw: Any, field_name: str) -> float:
+    """Validate that a formula config parameter is a finite positive number (not bool)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{field_name} must be a positive number.")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field_name} must be greater than 0.")
+    return value
+
+
 class CriterionConfigInput(BaseSchemaModel):
     """Single evaluation criterion configured by a facilitator."""
 
@@ -218,6 +229,32 @@ class CriterionConfigInput(BaseSchemaModel):
 
             cfg["star_weights"] = parse_star_weights(raw_weights, allow_missing=True)
             object.__setattr__(self, "config_json", cfg)
+        elif eval_type == "formula_wpm":
+            cfg = dict(self.config_json or {})
+            min_wpm = (
+                _parse_positive_number(cfg["ideal_min_wpm"], "ideal_min_wpm")
+                if "ideal_min_wpm" in cfg
+                else 110.0
+            )
+            max_wpm = (
+                _parse_positive_number(cfg["ideal_max_wpm"], "ideal_max_wpm")
+                if "ideal_max_wpm" in cfg
+                else 150.0
+            )
+            if min_wpm > max_wpm:
+                raise ValueError("ideal_min_wpm must be less than or equal to ideal_max_wpm.")
+        elif eval_type == "formula_pacing":
+            cfg = dict(self.config_json or {})
+            if "max_long_pause_sec" in cfg:
+                _parse_positive_number(cfg["max_long_pause_sec"], "max_long_pause_sec")
+        elif eval_type == "formula_filler":
+            cfg = dict(self.config_json or {})
+            if "filler_terms" in cfg:
+                raw_terms = cfg["filler_terms"]
+                if not isinstance(raw_terms, list) or any(
+                    not isinstance(term, str) or not term.strip() for term in raw_terms
+                ):
+                    raise ValueError("filler_terms must be a list of non-empty strings.")
         return self
 
 
@@ -297,13 +334,19 @@ class CommunicationUnitCreateRequest(BaseSchemaModel):
             return value.strip()
         return value
 
+    @pydantic.field_validator("slug", mode="before")
+    @classmethod
+    def _normalize_slug(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     @pydantic.field_validator("slug")
     @classmethod
     def _validate_slug(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if not _SLUG_RE.match(normalized):
+        if not _SLUG_RE.match(value):
             raise ValueError("Slug must contain lowercase letters, numbers, and hyphens only.")
-        return normalized
+        return value
 
     @pydantic.field_validator("youtube_url_or_id")
     @classmethod

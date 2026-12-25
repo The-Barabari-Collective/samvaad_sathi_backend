@@ -72,7 +72,7 @@ UNIT_1_DEFAULT_CRITERIA: tuple[dict, ...] = (
         "method": "formula_filler",
         "weight": 15.0,
         "rubric_text": "",
-        "config_json": {"filler_terms": ["um", "uh", "like", "you know", "actually"]},
+        "config_json": {"filler_terms": ["um", "uh", "you know", "actually"]},
         "sort_order": 5,
     },
 )
@@ -401,20 +401,83 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         ).scalar_one_or_none()
         return unit, criteria, prog, True
 
+    @staticmethod
+    async def ensure_next_unit_unlocked(
+        session: AsyncSession,
+        *,
+        student_id: int,
+        unit_position: int,
+        now: datetime.datetime,
+    ) -> None:
+        """Create or unlock the progress row for the next published unit after unit_position."""
+        next_unit = (
+            await session.execute(
+                sa.select(CommunicationUnit)
+                .where(
+                    CommunicationUnit.position > unit_position,
+                    CommunicationUnit.status == "published",
+                )
+                .order_by(CommunicationUnit.position.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if next_unit is None:
+            return
+        next_prog = (
+            await session.execute(
+                sa.select(CommunicationUnitProgress).where(
+                    CommunicationUnitProgress.student_id == student_id,
+                    CommunicationUnitProgress.unit_id == next_unit.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if next_prog is None:
+            session.add(
+                CommunicationUnitProgress(
+                    student_id=student_id,
+                    unit_id=next_unit.id,
+                    status="not_started",
+                    unlocked_at=now,
+                )
+            )
+        elif next_prog.status == "locked":
+            next_prog.status = "not_started"
+            next_prog.unlocked_at = next_prog.unlocked_at or now
+
+    async def _apply_lesson_completed(
+        self,
+        prog: CommunicationUnitProgress,
+        *,
+        unit_position: int,
+        now: datetime.datetime,
+    ) -> None:
+        prog.lesson_completed = True
+        if prog.status in {"locked", "not_started"}:
+            prog.status = "in_progress"
+            prog.unlocked_at = prog.unlocked_at or now
+        if prog.assessment_passed and prog.lesson_completed:
+            prog.status = "completed"
+            prog.completed_at = prog.completed_at or now
+            await self.ensure_next_unit_unlocked(
+                self.async_session,
+                student_id=prog.student_id,
+                unit_position=unit_position,
+                now=now,
+            )
+
     async def mark_lesson_completed(
         self, student_id: int, unit: CommunicationUnit
     ) -> CommunicationUnitProgress:
         now = datetime.datetime.now(datetime.timezone.utc)
-        prog = (
-            await self.async_session.execute(
-                sa.select(CommunicationUnitProgress)
-                .where(
-                    CommunicationUnitProgress.student_id == student_id,
-                    CommunicationUnitProgress.unit_id == unit.id,
-                )
-                .with_for_update()
+        stmt = (
+            sa.select(CommunicationUnitProgress)
+            .where(
+                CommunicationUnitProgress.student_id == student_id,
+                CommunicationUnitProgress.unit_id == unit.id,
             )
-        ).scalar_one_or_none()
+            .with_for_update()
+        )
+        prog = (await self.async_session.execute(stmt)).scalar_one_or_none()
 
         if prog is None:
             prog = CommunicationUnitProgress(
@@ -426,17 +489,40 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             )
             self.async_session.add(prog)
         else:
-            prog.lesson_completed = True
-            if prog.status in {"locked", "not_started"}:
-                prog.status = "in_progress"
-                prog.unlocked_at = prog.unlocked_at or now
-            if prog.assessment_passed and prog.lesson_completed:
-                prog.status = "completed"
-                prog.completed_at = prog.completed_at or now
+            await self._apply_lesson_completed(
+                prog, unit_position=unit.position, now=now
+            )
 
-        await self.async_session.commit()
+        try:
+            await self.async_session.commit()
+        except IntegrityError:
+            await self.async_session.rollback()
+            prog = (await self.async_session.execute(stmt)).scalar_one()
+            await self._apply_lesson_completed(
+                prog, unit_position=unit.position, now=now
+            )
+            await self.async_session.commit()
         await self.async_session.refresh(prog)
         return prog
+
+    async def _get_attempt_by_submission_id(
+        self,
+        *,
+        student_id: int,
+        unit_id: int,
+        client_submission_id: str,
+    ) -> CommunicationAssessmentAttempt | None:
+        existing = (
+            await self.async_session.execute(
+                sa.select(CommunicationAssessmentAttempt).where(
+                    CommunicationAssessmentAttempt.student_id == student_id,
+                    CommunicationAssessmentAttempt.client_submission_id == client_submission_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None and existing.unit_id != unit_id:
+            raise ValueError("client_submission_id has already been used for a different unit.")
+        return existing
 
     async def create_or_get_attempt(
         self,
@@ -447,14 +533,11 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         client_submission_id: str,
         audio_object_key: str,
     ) -> CommunicationAssessmentAttempt:
-        existing = (
-            await self.async_session.execute(
-                sa.select(CommunicationAssessmentAttempt).where(
-                    CommunicationAssessmentAttempt.student_id == student_id,
-                    CommunicationAssessmentAttempt.client_submission_id == client_submission_id,
-                )
-            )
-        ).scalar_one_or_none()
+        existing = await self._get_attempt_by_submission_id(
+            student_id=student_id,
+            unit_id=unit.id,
+            client_submission_id=client_submission_id,
+        )
         if existing is not None:
             return existing
 
@@ -498,28 +581,47 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
                 for c in criteria
             ],
         }
-        attempt = CommunicationAssessmentAttempt(
-            student_id=student_id,
-            unit_id=unit.id,
-            client_submission_id=client_submission_id,
-            audio_object_key=audio_object_key,
-            status="started",
-            criteria_snapshot_json=snapshot,
-        )
+
+        def _build_attempt() -> CommunicationAssessmentAttempt:
+            return CommunicationAssessmentAttempt(
+                student_id=student_id,
+                unit_id=unit.id,
+                client_submission_id=client_submission_id,
+                audio_object_key=audio_object_key,
+                status="started",
+                criteria_snapshot_json=snapshot,
+            )
+
+        attempt = _build_attempt()
         self.async_session.add(attempt)
         try:
             await self.async_session.commit()
         except IntegrityError:
             await self.async_session.rollback()
-            existing = (
-                await self.async_session.execute(
-                    sa.select(CommunicationAssessmentAttempt).where(
-                        CommunicationAssessmentAttempt.student_id == student_id,
-                        CommunicationAssessmentAttempt.client_submission_id == client_submission_id,
-                    )
+            existing = await self._get_attempt_by_submission_id(
+                student_id=student_id,
+                unit_id=unit.id,
+                client_submission_id=client_submission_id,
+            )
+            if existing is not None:
+                return existing
+
+            # The conflict came from a concurrent first-time CommunicationUnitProgress
+            # insert; retry inserting only the attempt row.
+            attempt = _build_attempt()
+            self.async_session.add(attempt)
+            try:
+                await self.async_session.commit()
+            except IntegrityError:
+                await self.async_session.rollback()
+                existing = await self._get_attempt_by_submission_id(
+                    student_id=student_id,
+                    unit_id=unit.id,
+                    client_submission_id=client_submission_id,
                 )
-            ).scalar_one()
-            return existing
+                if existing is not None:
+                    return existing
+                raise
         await self.async_session.refresh(attempt)
         return attempt
 
@@ -530,8 +632,6 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         list[CommunicationCriterionResult],
         bool,
     ] | None:
-        if not hasattr(self.async_session, "execute"):
-            return None
         attempt = (
             await self.async_session.execute(
                 sa.select(CommunicationAssessmentAttempt)
@@ -557,14 +657,11 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         list[CommunicationCriterionResult],
         bool,
     ] | None:
-        attempt = (
-            await self.async_session.execute(
-                sa.select(CommunicationAssessmentAttempt).where(
-                    CommunicationAssessmentAttempt.id == attempt_id,
-                    CommunicationAssessmentAttempt.student_id == student_id,
-                )
-            )
-        ).scalar_one_or_none()
+        stmt = sa.select(CommunicationAssessmentAttempt).where(
+            CommunicationAssessmentAttempt.id == attempt_id,
+            CommunicationAssessmentAttempt.student_id == student_id,
+        )
+        attempt = (await self.async_session.execute(stmt)).scalar_one_or_none()
         if attempt is None:
             return None
 
@@ -590,10 +687,13 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             if unit is not None:
                 next_unit = (
                     await self.async_session.execute(
-                        sa.select(CommunicationUnit).where(
-                            CommunicationUnit.position == unit.position + 1,
+                        sa.select(CommunicationUnit)
+                        .where(
+                            CommunicationUnit.position > unit.position,
                             CommunicationUnit.status == "published",
                         )
+                        .order_by(CommunicationUnit.position.asc())
+                        .limit(1)
                     )
                 ).scalar_one_or_none()
                 if next_unit is not None:
@@ -605,19 +705,41 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
                             )
                         )
                     ).scalar_one_or_none()
-                    next_unlocked = next_prog is not None and next_prog.status != "locked"
+                    if next_prog is not None:
+                        next_unlocked = next_prog.status != "locked"
+                    else:
+                        next_unlocked = await self.is_unit_unlocked_for_student(
+                            student_id, next_unit
+                        )
 
         return attempt, results, next_unlocked
 
-    async def mark_attempt_submitted(
+    async def _transition_attempt_to_submitted(
         self,
         attempt: CommunicationAssessmentAttempt,
         *,
-        duration_seconds: float | None,
-    ) -> CommunicationAssessmentAttempt:
+        allowed_statuses: tuple[str, ...],
+        duration_seconds: float | None = None,
+    ) -> tuple[CommunicationAssessmentAttempt, bool]:
+        values: dict[str, object] = {"status": "submitted"}
         if duration_seconds is not None:
-            attempt.duration_seconds = duration_seconds
-        attempt.status = "submitted"
+            values["duration_seconds"] = duration_seconds
+        claimed_id = (
+            await self.async_session.execute(
+                sa.update(CommunicationAssessmentAttempt)
+                .where(
+                    CommunicationAssessmentAttempt.id == attempt.id,
+                    CommunicationAssessmentAttempt.status.in_(allowed_statuses),
+                )
+                .values(**values)
+                .returning(CommunicationAssessmentAttempt.id)
+            )
+        ).scalar_one_or_none()
+        if claimed_id is None:
+            await self.async_session.rollback()
+            await self.async_session.refresh(attempt)
+            return attempt, False
+
         await self.async_session.execute(
             sa.update(CommunicationUnitProgress)
             .where(
@@ -629,7 +751,27 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         )
         await self.async_session.commit()
         await self.async_session.refresh(attempt)
-        return attempt
+        return attempt, True
+
+    async def mark_attempt_submitted(
+        self,
+        attempt: CommunicationAssessmentAttempt,
+        *,
+        duration_seconds: float | None,
+    ) -> tuple[CommunicationAssessmentAttempt, bool]:
+        return await self._transition_attempt_to_submitted(
+            attempt,
+            allowed_statuses=("started", "audio_uploaded"),
+            duration_seconds=duration_seconds,
+        )
+
+    async def requeue_stalled_processing_attempt(
+        self, attempt: CommunicationAssessmentAttempt
+    ) -> tuple[CommunicationAssessmentAttempt, bool]:
+        return await self._transition_attempt_to_submitted(
+            attempt,
+            allowed_statuses=("processing",),
+        )
 
     async def revert_attempt_submission(
         self,
@@ -638,16 +780,31 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         previous_status: str,
         previous_duration: float | None,
     ) -> None:
-        attempt.status = previous_status
-        attempt.duration_seconds = previous_duration
-        await self.async_session.execute(
-            sa.update(CommunicationUnitProgress)
-            .where(
-                CommunicationUnitProgress.student_id == attempt.student_id,
-                CommunicationUnitProgress.unit_id == attempt.unit_id,
-                CommunicationUnitProgress.status == "assessment_processing",
+        reverted_id = (
+            await self.async_session.execute(
+                sa.update(CommunicationAssessmentAttempt)
+                .where(
+                    CommunicationAssessmentAttempt.id == attempt.id,
+                    CommunicationAssessmentAttempt.status == "submitted",
+                )
+                .values(status=previous_status, duration_seconds=previous_duration)
+                .returning(CommunicationAssessmentAttempt.id)
             )
-            .values(status="in_progress")
-        )
+        ).scalar_one_or_none()
+        if reverted_id is None:
+            await self.async_session.rollback()
+            await self.async_session.refresh(attempt)
+            return
+
+        if previous_status != "processing":
+            await self.async_session.execute(
+                sa.update(CommunicationUnitProgress)
+                .where(
+                    CommunicationUnitProgress.student_id == attempt.student_id,
+                    CommunicationUnitProgress.unit_id == attempt.unit_id,
+                    CommunicationUnitProgress.status == "assessment_processing",
+                )
+                .values(status="in_progress")
+            )
         await self.async_session.commit()
         await self.async_session.refresh(attempt)

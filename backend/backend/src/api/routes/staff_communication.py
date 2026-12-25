@@ -200,7 +200,11 @@ async def archive_communication_unit(
 
 
 class _RephrasedRubricOutput(pydantic.BaseModel):
-    rephrased_rubric: str
+    rephrased_rubric: str = pydantic.Field(
+        validation_alias=pydantic.AliasChoices(
+            "rephrased_rubric", "scoring_instructions", "rubric", "text"
+        )
+    )
 
 
 @router.post("/rubric/rephrase", response_model=RubricRephraseResponse)
@@ -209,7 +213,6 @@ async def rephrase_rubric_with_ai(
     current_user=fastapi.Depends(get_current_creator_user),
 ):
     del current_user
-    import json
 
     system_prompt = (
         "You are an expert English communication curriculum designer. "
@@ -226,7 +229,7 @@ async def rephrase_rubric_with_ai(
         "facilitator_draft_rubric": payload.rubric_text,
     }
     try:
-        result, raw_text, _tokens, _model = await structured_output(
+        result, _err, _tokens, _model = await structured_output(
             _RephrasedRubricOutput,
             system_prompt=system_prompt,
             user_content=user_content,
@@ -240,18 +243,6 @@ async def rephrase_rubric_with_ai(
         ) from exc
 
     rephrased = result.rephrased_rubric.strip() if result else ""
-    if not rephrased and raw_text:
-        try:
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict):
-                for key in ("rephrased_rubric", "scoring_instructions", "rubric", "text"):
-                    val = parsed.get(key)
-                    if isinstance(val, str) and val.strip():
-                        rephrased = val.strip()
-                        break
-        except Exception:
-            pass
-
     if not rephrased:
         raise fastapi.HTTPException(
             status_code=503,

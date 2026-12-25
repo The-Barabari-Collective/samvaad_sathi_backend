@@ -256,3 +256,71 @@ def test_criterion_response_exposes_derived_evaluation_type():
     dumped = resp.model_dump(by_alias=True)
     assert dumped["evaluationType"] == "llm_star"
     assert dumped["evaluatorKind"] == "star"
+
+
+def test_slug_min_length_enforced_after_strip():
+    with pytest.raises(ValidationError):
+        CommunicationUnitCreateRequest(position=1, slug=" a ", title="Valid Title")
+
+
+def test_formula_config_json_validation():
+    ok_wpm = CriterionConfigInput(
+        criterion_key="wpm",
+        label="Pace",
+        method="formula_wpm",
+        weight=50,
+        config_json={"ideal_min_wpm": 110, "ideal_max_wpm": 150},
+    )
+    assert ok_wpm.config_json["ideal_min_wpm"] == 110
+
+    for bad_wpm in (
+        {"ideal_min_wpm": 160, "ideal_max_wpm": 120},
+        {"ideal_min_wpm": 170},
+        {"ideal_min_wpm": "fast"},
+        {"ideal_min_wpm": True},
+        {"ideal_max_wpm": 0},
+        {"ideal_max_wpm": None},
+    ):
+        with pytest.raises(ValidationError):
+            CriterionConfigInput(
+                criterion_key="wpm",
+                label="Pace",
+                method="formula_wpm",
+                weight=50,
+                config_json=bad_wpm,
+            )
+
+    for bad_pacing in (
+        {"max_long_pause_sec": 0},
+        {"max_long_pause_sec": -1.5},
+        {"max_long_pause_sec": "two"},
+        {"max_long_pause_sec": False},
+    ):
+        with pytest.raises(ValidationError):
+            CriterionConfigInput(
+                criterion_key="pause",
+                label="Pauses",
+                method="formula_pacing",
+                weight=50,
+                config_json=bad_pacing,
+            )
+
+    for bad_filler in (
+        {"filler_terms": "um"},
+        {"filler_terms": [123]},
+        {"filler_terms": [""]},
+        {"filler_terms": None},
+    ):
+        with pytest.raises(ValidationError):
+            CriterionConfigInput(
+                criterion_key="fillers",
+                label="Fillers",
+                method="formula_filler",
+                weight=50,
+                config_json=bad_filler,
+            )
+
+
+def test_evaluator_version_column_matches_migration_length():
+    col = CommunicationCriterionResult.__table__.c.evaluator_version
+    assert col.type.length == 32

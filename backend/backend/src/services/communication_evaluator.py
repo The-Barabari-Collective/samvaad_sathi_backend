@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 import boto3
+from botocore.exceptions import ClientError
 import pydantic
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,7 @@ from src.models.schemas.communication import (
     resolve_evaluation_type,
     resolve_evaluator_kind,
 )
+from src.repository.crud.communication import CommunicationCRUDRepository
 from src.services.aws_storage_config import load_storage_configuration
 from src.services.llm import structured_output
 from src.services.pace_analysis import calculate_pace_metrics
@@ -37,8 +39,9 @@ from src.services.whisper import (
 logger = logging.getLogger(__name__)
 
 EVALUATOR_VERSION = "v1"
+MAX_EVALUATOR_VERSION_LEN = 32
 STAR_PROMPT_VERSION = "star-v1"
-DEFAULT_FILLER_TERMS = ("um", "uh", "like", "you know", "actually", "basically", "so")
+DEFAULT_FILLER_TERMS = ("um", "uh", "you know", "actually", "basically")
 MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
 ALLOWED_AUDIO_CONTENT_TYPES = frozenset(
     {
@@ -115,22 +118,34 @@ async def download_audio_bytes(object_key: str) -> bytes:
 
     def _fetch() -> bytes:
         client = boto3.client("s3", **cfg.client_options)
-        head = client.head_object(Bucket=cfg.bucket, Key=object_key)
-        size = int(head.get("ContentLength") or 0)
-        if size <= 0:
-            raise PermanentEvaluationError("AUDIO_EMPTY", "Uploaded audio file is empty.")
-        if size > MAX_AUDIO_BYTES:
-            raise PermanentEvaluationError(
-                "AUDIO_TOO_LARGE",
-                f"Uploaded audio ({size} bytes) exceeds {MAX_AUDIO_BYTES} byte limit.",
-            )
-        content_type = str(head.get("ContentType") or "").split(";")[0].strip().lower()
-        if content_type and content_type not in ALLOWED_AUDIO_CONTENT_TYPES:
-            raise PermanentEvaluationError(
-                "AUDIO_INVALID_TYPE", f"Unsupported audio Content-Type '{content_type}'."
-            )
-        response = client.get_object(Bucket=cfg.bucket, Key=object_key)
-        return response["Body"].read()
+        try:
+            head = client.head_object(Bucket=cfg.bucket, Key=object_key)
+            size = int(head.get("ContentLength") or 0)
+            if size <= 0:
+                raise PermanentEvaluationError("AUDIO_EMPTY", "Uploaded audio file is empty.")
+            if size > MAX_AUDIO_BYTES:
+                raise PermanentEvaluationError(
+                    "AUDIO_TOO_LARGE",
+                    f"Uploaded audio ({size} bytes) exceeds {MAX_AUDIO_BYTES} byte limit.",
+                )
+            content_type = str(head.get("ContentType") or "").split(";")[0].strip().lower()
+            if content_type and content_type not in ALLOWED_AUDIO_CONTENT_TYPES:
+                raise PermanentEvaluationError(
+                    "AUDIO_INVALID_TYPE", f"Unsupported audio Content-Type '{content_type}'."
+                )
+            response = client.get_object(Bucket=cfg.bucket, Key=object_key)
+            return response["Body"].read()
+        except ClientError as exc:
+            response_meta = exc.response if isinstance(getattr(exc, "response", None), dict) else {}
+            err = response_meta.get("Error") or {}
+            code = str(err.get("Code") or "")
+            status_code = (response_meta.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+            if code in {"404", "NoSuchKey", "NotFound"} or status_code == 404:
+                raise PermanentEvaluationError(
+                    "AUDIO_NOT_FOUND",
+                    f"Uploaded audio '{object_key}' was not found in storage.",
+                ) from exc
+            raise
 
     return await asyncio.to_thread(_fetch)
 
@@ -180,21 +195,39 @@ def evaluate_pacing(
     cfg = config_json or {}
     max_long_pause_sec = float(cfg.get("max_long_pause_sec", 2.0))
 
-    if len(word_timestamps) < 2:
+    normalized_words = [
+        {
+            "start": float(w["start"]),
+            "end": float(w["end"]),
+            "word": str(w.get("word") or ""),
+        }
+        for w in word_timestamps
+        if isinstance(w, dict) and w.get("start") is not None and w.get("end") is not None
+    ]
+    if len(normalized_words) < 2:
         return 50.0, {"long_pause_count": 0, "longest_pause_sec": 0.0}, (
             "Too few words to analyze pacing variation."
         )
 
     pauses: list[float] = []
-    for idx in range(1, len(word_timestamps)):
-        prev_end = float(word_timestamps[idx - 1].get("end", 0.0))
-        curr_start = float(word_timestamps[idx].get("start", 0.0))
+    for idx in range(1, len(normalized_words)):
+        prev_end = normalized_words[idx - 1]["end"]
+        curr_start = normalized_words[idx]["start"]
         gap = max(0.0, curr_start - prev_end)
         if gap > max_long_pause_sec:
             pauses.append(round(gap, 2))
 
-    pace_metrics = calculate_pace_metrics(word_timestamps) or {}
-    ideal_pct = float(pace_metrics.get("ideal_pct", 70.0))
+    speech_span = (
+        max(w["end"] for w in normalized_words) - min(w["start"] for w in normalized_words)
+    )
+    if speech_span >= 5.0:
+        pace_metrics = calculate_pace_metrics(normalized_words) or {}
+        raw_ideal_pct = (
+            pace_metrics.get("ideal_pct") if pace_metrics.get("segments") else None
+        )
+        ideal_pct = float(raw_ideal_pct) if raw_ideal_pct is not None else 70.0
+    else:
+        ideal_pct = 70.0
     longest_pause = max(pauses) if pauses else 0.0
     long_pause_count = len(pauses)
 
@@ -299,7 +332,9 @@ async def evaluate_llm_criterion(
         )
 
     raw = {
-        "evidence_quotes": result.evidence_quotes,
+        "evidence_quotes": _verify_evidence_quotes(
+            list(result.evidence_quotes), transcript
+        ),
         "delivery_stats": delivery_stats,
     }
     return round(float(result.score), 1), raw, result.feedback.strip(), model_name
@@ -651,9 +686,10 @@ async def evaluate_attempt_pipeline(
                         f"Unsupported evaluation type: {eval_type} (v{version})",
                     )
                 evaluator = (
-                    star_evaluator
-                    if star_evaluator is not evaluate_llm_star_criterion
-                    else default_star_fn
+                    default_star_fn
+                    if star_evaluator is None
+                    or star_evaluator is evaluate_llm_star_criterion
+                    else star_evaluator
                 )
                 s, raw, fb, model_name = await evaluator(
                     criterion_label=crit["label"],
@@ -688,7 +724,7 @@ async def evaluate_attempt_pipeline(
                     score=score,
                     weighted_score=weighted,
                     feedback=fb,
-                    evaluator_version=ev_ver,
+                    evaluator_version=str(ev_ver or EVALUATOR_VERSION)[:MAX_EVALUATOR_VERSION_LEN],
                 )
             )
 
@@ -733,38 +769,12 @@ async def evaluate_attempt_pipeline(
             if progress.completed_at is None:
                 progress.completed_at = now
 
-            next_unit = (
-                await session.execute(
-                    sa.select(CommunicationUnit)
-                    .where(
-                        CommunicationUnit.position > unit.position,
-                        CommunicationUnit.status == "published",
-                    )
-                    .order_by(CommunicationUnit.position.asc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if next_unit is not None:
-                next_prog = (
-                    await session.execute(
-                        sa.select(CommunicationUnitProgress).where(
-                            CommunicationUnitProgress.student_id == attempt.student_id,
-                            CommunicationUnitProgress.unit_id == next_unit.id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if next_prog is None:
-                    session.add(
-                        CommunicationUnitProgress(
-                            student_id=attempt.student_id,
-                            unit_id=next_unit.id,
-                            status="not_started",
-                            unlocked_at=now,
-                        )
-                    )
-                elif next_prog.status == "locked":
-                    next_prog.status = "not_started"
-                    next_prog.unlocked_at = next_prog.unlocked_at or now
+            await CommunicationCRUDRepository.ensure_next_unit_unlocked(
+                session,
+                student_id=attempt.student_id,
+                unit_position=unit.position,
+                now=now,
+            )
         else:
             progress.status = "in_progress"
 

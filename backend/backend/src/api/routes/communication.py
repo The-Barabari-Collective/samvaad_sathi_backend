@@ -22,7 +22,7 @@ from src.models.schemas.communication import (
 )
 from src.repository.crud.communication import CommunicationCRUDRepository
 from src.services.communication_evaluator import create_presigned_audio_upload_url
-from src.worker.queue import enqueue_job
+from src.worker.queue import clear_completed_job, enqueue_job, get_job_status
 
 router = fastapi.APIRouter(prefix="/v2/communication", tags=["communication"])
 
@@ -242,13 +242,21 @@ async def create_assessment_attempt(
 
     submission_id = str(payload.client_submission_id)
     object_key = f"Samvaad-Saathi/communication/{current_user.id}/unit-{unit.id}/{submission_id}.{ext}"
-    attempt = await repo.create_or_get_attempt(
-        student_id=current_user.id,
-        unit=unit,
-        criteria=criteria,
-        client_submission_id=submission_id,
-        audio_object_key=object_key,
-    )
+    try:
+        attempt = await repo.create_or_get_attempt(
+            student_id=current_user.id,
+            unit=unit,
+            criteria=criteria,
+            client_submission_id=submission_id,
+            audio_object_key=object_key,
+        )
+    except ValueError as exc:
+        raise fastapi.HTTPException(status_code=409, detail=str(exc)) from exc
+    if attempt.status not in {"started", "audio_uploaded"}:
+        raise fastapi.HTTPException(
+            status_code=409,
+            detail=f"Cannot upload audio for an attempt in '{attempt.status}' status.",
+        )
     upload_url = create_presigned_audio_upload_url(
         attempt.audio_object_key or object_key, content_type=payload.content_type
     )
@@ -274,7 +282,7 @@ async def submit_assessment_attempt(
         raise fastapi.HTTPException(status_code=404, detail="Assessment attempt not found.")
     attempt, results, next_unlocked = found
 
-    if attempt.status in {"processing", "scored"}:
+    if attempt.status == "scored":
         return _build_attempt_response(attempt, results, next_unlocked)
 
     if attempt.status == "failed":
@@ -283,19 +291,53 @@ async def submit_assessment_attempt(
             detail="This attempt has failed. Please start a new recording attempt.",
         )
 
+    job_key = f"communication-attempt-{attempt.id}"
     previous_status = attempt.status
     previous_duration = attempt.duration_seconds
-    transitioned = attempt.status != "submitted"
-    if transitioned:
-        attempt = await repo.mark_attempt_submitted(
+    transitioned = False
+
+    if attempt.status == "processing":
+        job_info = await get_job_status(job_key)
+        job_state = job_info.get("status")
+        if job_state not in {"not_found", "failed", "complete"}:
+            return _build_attempt_response(attempt, results, next_unlocked)
+        if job_state in {"failed", "complete"}:
+            await clear_completed_job(job_key)
+        attempt, transitioned = await repo.requeue_stalled_processing_attempt(attempt)
+    elif attempt.status in {"started", "audio_uploaded"}:
+        attempt, transitioned = await repo.mark_attempt_submitted(
             attempt, duration_seconds=payload.duration_seconds
         )
+
+    if previous_status != "submitted" and not transitioned:
+        if attempt.status == "failed":
+            raise fastapi.HTTPException(
+                status_code=409,
+                detail="This attempt has failed. Please start a new recording attempt.",
+            )
+        if attempt.status != "submitted":
+            refreshed = await repo.get_attempt_for_student(attempt.id, current_user.id)
+            if refreshed is not None:
+                return _build_attempt_response(*refreshed)
+            return _build_attempt_response(attempt, results, next_unlocked)
 
     job_id = await enqueue_job(
         "evaluate_communication_attempt_task",
         attempt_id=attempt.id,
-        _job_id=f"communication-attempt-{attempt.id}",
+        _job_id=job_key,
     )
+    if job_id is None:
+        job_info = await get_job_status(job_key)
+        job_state = job_info.get("status")
+        if job_state in {"queued", "in_progress", "deferred"}:
+            job_id = job_key
+        elif job_state in {"failed", "complete"}:
+            await clear_completed_job(job_key)
+            job_id = await enqueue_job(
+                "evaluate_communication_attempt_task",
+                attempt_id=attempt.id,
+                _job_id=job_key,
+            )
     if job_id is None:
         if transitioned:
             await repo.revert_attempt_submission(
@@ -307,7 +349,11 @@ async def submit_assessment_attempt(
             status_code=503,
             detail="Evaluation queue is temporarily unavailable. Please retry submitting.",
         )
-    return _build_attempt_response(attempt, [], False)
+    return _build_attempt_response(
+        attempt,
+        [] if transitioned else results,
+        False if transitioned else next_unlocked,
+    )
 
 
 @router.get("/attempts/{attempt_id}", response_model=AttemptResultResponse)

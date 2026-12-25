@@ -65,10 +65,40 @@ def test_deterministic_evaluators():
     assert 0 <= score_pace <= 100
 
     score_fill, raw_fill, _ = evaluate_fillers(
-        "Um hello I am uh Asha and like I study CS", 30.0
+        "Um hello I am uh Asha and actually I study CS", 30.0
     )
     assert raw_fill["total_fillers"] == 3
     assert score_fill < 100.0
+
+    # Normal usage of "like" and "so" must not be penalized by defaults.
+    score_clean, raw_clean, _ = evaluate_fillers(
+        "I would like to introduce myself so that we can talk.", 30.0
+    )
+    assert raw_clean["total_fillers"] == 0
+    assert score_clean == 100.0
+
+    # Short speech segment (< 5s span) and None timestamps must not penalize or crash.
+    short_words = [
+        {"word": "Hello", "start": 0.0, "end": 0.4},
+        {"word": "broken", "start": None, "end": 0.5},
+        {"word": "world", "start": 0.6, "end": 1.2},
+    ]
+    short_score, short_raw, short_fb = evaluate_pacing(short_words, 8.0)
+    assert short_raw["ideal_pace_pct"] == 70.0
+    assert short_score == 82.0
+    assert "Smooth" in short_fb
+
+    # 5.0s span with IEEE-754 rounding (0.3 -> 5.3) where 5-s windows execute 0 times
+    # must also fall back to 70.0 instead of 0.0.
+    boundary_words = [
+        {"word": "Start", "start": 0.3, "end": 0.7},
+        {"word": "mid", "start": 2.0, "end": 2.4},
+        {"word": "here", "start": 3.5, "end": 3.9},
+        {"word": "End", "start": 4.9, "end": 5.3},
+    ]
+    boundary_score, boundary_raw, _ = evaluate_pacing(boundary_words, 5.3)
+    assert boundary_raw["ideal_pace_pct"] == 70.0
+    assert boundary_score == 82.0
 
 
 def test_get_locked_unit_returns_403_unit_locked(monkeypatch):
@@ -114,6 +144,11 @@ def test_student_unit_detail_hides_internal_rubric_fields(monkeypatch):
         CommunicationCRUDRepository,
         "get_published_unit_by_slug_for_student",
         AsyncMock(return_value=(unit1, [crit], None, True)),
+    )
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "get_latest_attempt_for_student_unit",
+        AsyncMock(return_value=None),
     )
     client = _build_student_client()
     resp = client.get("/v2/communication/units/who-am-i")
@@ -702,3 +737,688 @@ def test_build_attempt_response_handles_missing_snapshot_metadata():
     dumped = resp.model_dump(by_alias=True)
     assert dumped["criterionResults"][0]["evaluationType"] is None
     assert dumped["criterionResults"][0]["evaluatorKind"] is None
+
+
+def test_submit_treats_existing_dedup_job_as_enqueued(monkeypatch):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    submitted_attempt = CommunicationAssessmentAttempt(
+        id=42,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-42",
+        status="submitted",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "get_attempt_for_student",
+        AsyncMock(return_value=(submitted_attempt, [], False)),
+    )
+    monkeypatch.setattr(student_comm_module, "enqueue_job", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        student_comm_module,
+        "get_job_status",
+        AsyncMock(return_value={"status": "queued"}),
+    )
+
+    client = _build_student_client()
+    resp_queued = client.post("/v2/communication/attempts/42/submit", json={})
+    assert resp_queued.status_code == 200
+    assert resp_queued.json()["status"] == "submitted"
+
+    monkeypatch.setattr(
+        student_comm_module,
+        "get_job_status",
+        AsyncMock(return_value={"status": "not_found"}),
+    )
+    resp_missing = client.post("/v2/communication/attempts/42/submit", json={})
+    assert resp_missing.status_code == 503
+
+    # Stale "complete" result key while DB row is still "submitted" clears and re-enqueues.
+    clear_mock = AsyncMock(return_value=True)
+    enqueue_mock = AsyncMock(side_effect=[None, "communication-attempt-42"])
+    monkeypatch.setattr(student_comm_module, "clear_completed_job", clear_mock)
+    monkeypatch.setattr(student_comm_module, "enqueue_job", enqueue_mock)
+    monkeypatch.setattr(
+        student_comm_module,
+        "get_job_status",
+        AsyncMock(return_value={"status": "complete"}),
+    )
+    resp_stale_complete = client.post("/v2/communication/attempts/42/submit", json={})
+    assert resp_stale_complete.status_code == 200
+    clear_mock.assert_awaited_once_with("communication-attempt-42")
+    assert enqueue_mock.await_count == 2
+
+
+def test_submit_does_not_requeue_when_stalled_processing_loses_race_and_revert_keeps_progress(monkeypatch):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    processing_attempt = CommunicationAssessmentAttempt(
+        id=102,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-102",
+        status="processing",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    scored_attempt = CommunicationAssessmentAttempt(
+        id=102,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-102",
+        status="scored",
+        final_score=88.0,
+        passed=True,
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    get_mock = AsyncMock(
+        side_effect=[
+            (processing_attempt, [], False),
+            (scored_attempt, [], False),
+        ]
+    )
+    monkeypatch.setattr(CommunicationCRUDRepository, "get_attempt_for_student", get_mock)
+    monkeypatch.setattr(student_comm_module, "get_job_status", AsyncMock(return_value={"status": "not_found"}))
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "requeue_stalled_processing_attempt",
+        AsyncMock(return_value=(scored_attempt, False)),
+    )
+    enqueue_mock = AsyncMock()
+    monkeypatch.setattr(student_comm_module, "enqueue_job", enqueue_mock)
+
+    client = _build_student_client()
+    resp = client.post("/v2/communication/attempts/102/submit", json={})
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "scored"
+    enqueue_mock.assert_not_awaited()
+    assert get_mock.await_args_list[0].kwargs == {}
+
+    # Reverting a stalled "processing" attempt must keep unit progress in assessment_processing.
+    executed_stmts = []
+
+    class _RevertSession:
+        async def execute(self, stmt):
+            executed_stmts.append(stmt)
+            return SimpleNamespace(scalar_one_or_none=lambda: 102)
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    repo = CommunicationCRUDRepository(_RevertSession())  # type: ignore[arg-type]
+    asyncio.run(
+        repo.revert_attempt_submission(
+            processing_attempt, previous_status="processing", previous_duration=None
+        )
+    )
+    assert len(executed_stmts) == 1
+
+    executed_stmts.clear()
+    asyncio.run(
+        repo.revert_attempt_submission(
+            processing_attempt, previous_status="started", previous_duration=None
+        )
+    )
+    assert len(executed_stmts) == 2
+
+
+def test_submit_does_not_overwrite_processing_when_claim_loses_race(monkeypatch):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    started_attempt = CommunicationAssessmentAttempt(
+        id=77,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-77",
+        status="started",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    processing_attempt = CommunicationAssessmentAttempt(
+        id=77,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-77",
+        status="processing",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    get_mock = AsyncMock(
+        side_effect=[
+            (started_attempt, [], False),
+            (processing_attempt, [], False),
+        ]
+    )
+    monkeypatch.setattr(CommunicationCRUDRepository, "get_attempt_for_student", get_mock)
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "mark_attempt_submitted",
+        AsyncMock(return_value=(processing_attempt, False)),
+    )
+    enqueue_mock = AsyncMock()
+    monkeypatch.setattr(student_comm_module, "enqueue_job", enqueue_mock)
+
+    client = _build_student_client()
+    resp = client.post("/v2/communication/attempts/77/submit", json={"durationSeconds": 25})
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "processing"
+    enqueue_mock.assert_not_awaited()
+
+
+def test_mark_attempt_submitted_refuses_to_overwrite_processing():
+    attempt = CommunicationAssessmentAttempt(
+        id=88,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-88",
+        status="processing",
+        criteria_snapshot_json=[],
+    )
+
+    class _FakeSession:
+        async def execute(self, _stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def rollback(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+        async def commit(self):
+            raise AssertionError("commit should not be called when claim fails")
+
+    repo = CommunicationCRUDRepository(_FakeSession())  # type: ignore[arg-type]
+    updated, transitioned = asyncio.run(
+        repo.mark_attempt_submitted(attempt, duration_seconds=20.0)
+    )
+    assert transitioned is False
+    assert updated.status == "processing"
+
+
+def test_next_unit_unlocked_after_lesson_completion_and_position_gaps():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    unit1 = CommunicationUnit(id=1, position=1, slug="u1", title="U1", status="published")
+    unit3 = CommunicationUnit(id=3, position=3, slug="u3", title="U3", status="published")
+    prog1 = CommunicationUnitProgress(
+        id=1,
+        student_id=55,
+        unit_id=1,
+        status="in_progress",
+        lesson_completed=False,
+        assessment_passed=True,
+    )
+    added = []
+
+    class _MarkLessonSession:
+        def __init__(self):
+            self.calls = 0
+
+        def add(self, obj):
+            added.append(obj)
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            mapping = {1: prog1, 2: unit3, 3: None}
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    repo = CommunicationCRUDRepository(_MarkLessonSession())  # type: ignore[arg-type]
+    res_prog = asyncio.run(repo.mark_lesson_completed(55, unit1))
+    assert res_prog.status == "completed"
+    assert len(added) == 1
+    assert added[0].unit_id == 3
+    assert added[0].status == "not_started"
+
+    # Also verify get_attempt_for_student falls back to is_unit_unlocked_for_student
+    # when next_prog is missing and resolves next published unit across position gaps.
+    attempt = CommunicationAssessmentAttempt(
+        id=91,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-91",
+        status="scored",
+        passed=True,
+        created_at=now,
+    )
+
+    class _GetAttemptSession:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(scalar_one_or_none=lambda: attempt)
+            if self.calls == 2:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            mapping = {
+                3: unit1,
+                4: unit3,
+                5: None,   # next_prog missing
+                6: unit1,  # is_unit_unlocked_for_student(unit3) -> prev_unit
+                7: prog1,  # prev_prog.status == "completed"
+            }
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+    repo2 = CommunicationCRUDRepository(_GetAttemptSession())  # type: ignore[arg-type]
+    found = asyncio.run(repo2.get_attempt_for_student(91, 55))
+    assert found is not None
+    assert found[2] is True
+
+
+def test_download_audio_bytes_maps_s3_not_found_to_permanent_error(monkeypatch):
+    from botocore.exceptions import ClientError
+    from src.services.communication_evaluator import PermanentEvaluationError, download_audio_bytes
+
+    class _FakeS3:
+        def head_object(self, **_kw):
+            raise ClientError(
+                {"Error": {"Code": "404", "Message": "Not Found"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+                "HeadObject",
+            )
+
+    monkeypatch.setattr(
+        evaluator_module,
+        "load_storage_configuration",
+        lambda: SimpleNamespace(bucket="test-bucket", client_options={}),
+    )
+    monkeypatch.setattr(evaluator_module.boto3, "client", lambda *_a, **_kw: _FakeS3())
+
+    with pytest.raises(PermanentEvaluationError) as exc_info:
+        asyncio.run(download_audio_bytes("missing/audio.webm"))
+    assert exc_info.value.code == "AUDIO_NOT_FOUND"
+
+
+def test_evaluate_llm_criterion_verifies_quotes_and_star_none_fallback(monkeypatch):
+    fake_llm_out = SimpleNamespace(
+        score=88.0,
+        feedback="Good clear speech.",
+        evidence_quotes=["Hello my name is Asha", "made up quote", "I study engineering", "extra quote"],
+    )
+    monkeypatch.setattr(
+        evaluator_module,
+        "structured_output",
+        AsyncMock(return_value=(fake_llm_out, None, 100, "gpt-4o-mini")),
+    )
+    score, raw, _fb, _model = asyncio.run(
+        evaluator_module.evaluate_llm_criterion(
+            criterion_label="Self-Intro",
+            rubric_text="Introduce yourself.",
+            assessment_instructions="Speak about yourself.",
+            transcript="Hello my name is Asha and I study engineering in Pune.",
+            delivery_stats={},
+        )
+    )
+    assert score == 88.0
+    assert raw["evidence_quotes"] == ["Hello my name is Asha", "I study engineering"]
+
+    # Passing star_evaluator=None to evaluate_attempt_pipeline must fall back cleanly.
+    now = datetime.datetime.now(datetime.timezone.utc)
+    long_model_id = "ft:gpt-4o-mini-2024-07-18:barabari:communication-eval:1234567890"
+    attempt = CommunicationAssessmentAttempt(
+        id=95,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-star-none",
+        audio_object_key="communication/55/unit-1/sub-star-none.webm",
+        duration_seconds=30.0,
+        status="submitted",
+        criteria_snapshot_json={
+            "unit_config": {"assessment_instructions": "STAR", "passing_percentage": 60.0, "min_duration_sec": 15, "max_duration_sec": 120},
+            "criteria": [
+                {
+                    "id": 10,
+                    "criterion_key": "star_story",
+                    "label": "STAR",
+                    "method": "llm_rubric",
+                    "weight": 100.0,
+                    "rubric_text": "",
+                    "config_json": {"framework": "star", "framework_version": 1},
+                }
+            ],
+        },
+        created_at=now,
+    )
+    unit1 = CommunicationUnit(id=1, position=1, slug="u1", title="U1", passing_percentage=60.0)
+    prog1 = CommunicationUnitProgress(id=1, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=True)
+
+    class _FakeSession:
+        def __init__(self):
+            self.added = []
+            self.calls = 0
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: prog1, 5: None}
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    fake_star_out = SimpleNamespace(
+        situation=SimpleNamespace(score=80.0, feedback="Good situation.", evidence_quotes=[]),
+        task=SimpleNamespace(score=80.0, feedback="Good task.", evidence_quotes=[]),
+        action=SimpleNamespace(score=80.0, feedback="Good action.", evidence_quotes=[]),
+        result=SimpleNamespace(score=80.0, feedback="Good result.", evidence_quotes=[]),
+        overall_feedback="Solid STAR story.",
+    )
+    monkeypatch.setattr(
+        evaluator_module,
+        "structured_output",
+        AsyncMock(return_value=(fake_star_out, None, 120, long_model_id)),
+    )
+    monkeypatch.setitem(
+        evaluator_module.LLM_EVALUATORS,
+        ("star", 1),
+        evaluator_module.evaluate_llm_star_criterion,
+    )
+
+    session = _FakeSession()
+    words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
+    asyncio.run(
+        evaluate_attempt_pipeline(
+            session,  # type: ignore[arg-type]
+            95,
+            audio_loader=AsyncMock(return_value=b"audio"),
+            transcriber=AsyncMock(return_value=({"text": "My story " * 15, "words": words, "duration": 30.0}, None, 10, "whisper-1")),
+            star_evaluator=None,
+        )
+    )
+    assert attempt.status == "scored"
+    crit_results = [x for x in session.added if isinstance(x, CommunicationCriterionResult)]
+    assert len(crit_results) == 1
+    assert crit_results[0].evaluator_version == long_model_id[:32]
+
+
+def test_create_attempt_rejects_cross_unit_submission_id_and_finalized_upload_url(monkeypatch):
+    unit2 = SimpleNamespace(id=2, position=2, slug="my-world", title="My World")
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "get_published_unit_by_slug_for_student",
+        AsyncMock(return_value=(unit2, [], None, True)),
+    )
+
+    # 1) Cross-unit client_submission_id returns 409.
+    existing_other_unit = CommunicationAssessmentAttempt(
+        id=12, student_id=55, unit_id=1, client_submission_id="11111111-1111-1111-1111-111111111111", status="started"
+    )
+
+    class _FakeRepoSession:
+        async def execute(self, _stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: existing_other_unit)
+
+    repo = CommunicationCRUDRepository(_FakeRepoSession())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="different unit"):
+        asyncio.run(
+            repo.create_or_get_attempt(
+                student_id=55,
+                unit=unit2,  # type: ignore[arg-type]
+                criteria=[],
+                client_submission_id="11111111-1111-1111-1111-111111111111",
+                audio_object_key="k",
+            )
+        )
+
+    # 2) Existing scored attempt does not issue a fresh presigned upload URL.
+    scored_attempt = CommunicationAssessmentAttempt(
+        id=13,
+        student_id=55,
+        unit_id=2,
+        client_submission_id="22222222-2222-2222-2222-222222222222",
+        audio_object_key="k",
+        status="scored",
+    )
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "create_or_get_attempt",
+        AsyncMock(return_value=scored_attempt),
+    )
+    presign_mock = AsyncMock()
+    monkeypatch.setattr(student_comm_module, "create_presigned_audio_upload_url", presign_mock)
+
+    client = _build_student_client()
+    resp = client.post(
+        "/v2/communication/units/my-world/attempts",
+        json={
+            "clientSubmissionId": "22222222-2222-2222-2222-222222222222",
+            "contentType": "audio/webm",
+        },
+    )
+    assert resp.status_code == 409
+    presign_mock.assert_not_called()
+
+
+def test_short_speech_preserves_avg_wpm_for_pacing_practice_and_interview_analysis():
+    from src.services.pace_analysis import calculate_pace_metrics, provide_pace_feedback
+
+    short_words = [
+        {"word": "Hello", "start": 0.0, "end": 0.4},
+        {"word": "my", "start": 0.5, "end": 0.8},
+        {"word": "name", "start": 0.9, "end": 1.2},
+        {"word": "is", "start": 1.3, "end": 1.5},
+        {"word": "Asha", "start": 1.6, "end": 2.0},
+    ]
+    metrics = calculate_pace_metrics(short_words)
+    assert metrics is not None
+    assert metrics["avg_wpm"] == 150.0
+    assert "window_count" not in metrics
+
+    feedback_res = provide_pace_feedback({"words": short_words})
+    assert isinstance(feedback_res, dict)
+    assert feedback_res["wpm"] == 150.0
+    assert "feedback" in feedback_res
+
+
+def test_mark_lesson_completed_recovers_from_concurrent_insert_integrity_error():
+    from sqlalchemy.exc import IntegrityError
+
+    unit1 = CommunicationUnit(id=1, position=1, slug="u1", title="U1", status="published")
+    unit2 = CommunicationUnit(id=2, position=2, slug="u2", title="U2", status="published")
+    winner_prog = CommunicationUnitProgress(
+        id=10,
+        student_id=55,
+        unit_id=1,
+        status="in_progress",
+        lesson_completed=False,
+        assessment_passed=True,
+    )
+    added = []
+
+    class _RaceSession:
+        def __init__(self):
+            self.exec_calls = 0
+            self.commit_calls = 0
+            self.rolled_back = False
+
+        def add(self, obj):
+            added.append(obj)
+
+        async def execute(self, _stmt):
+            self.exec_calls += 1
+            if self.exec_calls == 1:
+                return SimpleNamespace(scalar_one_or_none=lambda: None)
+            if self.exec_calls == 2:
+                return SimpleNamespace(scalar_one=lambda: winner_prog)
+            if self.exec_calls == 3:
+                return SimpleNamespace(scalar_one_or_none=lambda: unit2)
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def commit(self):
+            self.commit_calls += 1
+            if self.commit_calls == 1:
+                raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+
+        async def rollback(self):
+            self.rolled_back = True
+
+        async def refresh(self, _obj):
+            return None
+
+    session = _RaceSession()
+    repo = CommunicationCRUDRepository(session)  # type: ignore[arg-type]
+    prog = asyncio.run(repo.mark_lesson_completed(55, unit1))
+
+    assert session.rolled_back is True
+    assert session.commit_calls == 2
+    assert prog is winner_prog
+    assert prog.lesson_completed is True
+    assert prog.status == "completed"
+    assert any(
+        isinstance(obj, CommunicationUnitProgress) and obj.unit_id == 2 and obj.status == "not_started"
+        for obj in added
+    )
+
+
+def test_submit_recovers_stalled_processing_attempt_when_job_missing_or_finished(monkeypatch):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    processing_attempt = CommunicationAssessmentAttempt(
+        id=101,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-101",
+        status="processing",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    requeued_attempt = CommunicationAssessmentAttempt(
+        id=101,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-101",
+        status="submitted",
+        criteria_snapshot_json={"unit_config": {}, "criteria": []},
+        created_at=now,
+    )
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "get_attempt_for_student",
+        AsyncMock(return_value=(processing_attempt, [], False)),
+    )
+
+    # 1) Active job in Redis -> stays processing, does not re-enqueue.
+    requeue_mock = AsyncMock(return_value=(requeued_attempt, True))
+    monkeypatch.setattr(
+        CommunicationCRUDRepository, "requeue_stalled_processing_attempt", requeue_mock
+    )
+    monkeypatch.setattr(
+        student_comm_module, "get_job_status", AsyncMock(return_value={"status": "in_progress"})
+    )
+    clear_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(student_comm_module, "clear_completed_job", clear_mock)
+    enqueue_mock = AsyncMock(return_value="communication-attempt-101")
+    monkeypatch.setattr(student_comm_module, "enqueue_job", enqueue_mock)
+
+    client = _build_student_client()
+    resp_active = client.post("/v2/communication/attempts/101/submit", json={})
+    assert resp_active.status_code == 200
+    assert resp_active.json()["status"] == "processing"
+    requeue_mock.assert_not_awaited()
+    enqueue_mock.assert_not_awaited()
+
+    # 2) Missing job in Redis ("not_found") -> resets to submitted and re-enqueues.
+    monkeypatch.setattr(
+        student_comm_module, "get_job_status", AsyncMock(return_value={"status": "not_found"})
+    )
+    resp_missing = client.post("/v2/communication/attempts/101/submit", json={})
+    assert resp_missing.status_code == 200
+    assert resp_missing.json()["status"] == "submitted"
+    requeue_mock.assert_awaited_once()
+    clear_mock.assert_not_awaited()
+    enqueue_mock.assert_awaited_with(
+        "evaluate_communication_attempt_task",
+        attempt_id=101,
+        _job_id="communication-attempt-101",
+    )
+
+    # 3) Stale failed/complete result key -> clears result key, resets, and re-enqueues.
+    requeue_mock.reset_mock()
+    enqueue_mock.reset_mock()
+    monkeypatch.setattr(
+        student_comm_module, "get_job_status", AsyncMock(return_value={"status": "failed"})
+    )
+    resp_failed_job = client.post("/v2/communication/attempts/101/submit", json={})
+    assert resp_failed_job.status_code == 200
+    assert resp_failed_job.json()["status"] == "submitted"
+    clear_mock.assert_awaited_once_with("communication-attempt-101")
+    requeue_mock.assert_awaited_once()
+    enqueue_mock.assert_awaited_once()
+
+
+def test_create_or_get_attempt_recovers_when_concurrent_progress_insert_wins():
+    from sqlalchemy.exc import IntegrityError
+
+    unit1 = CommunicationUnit(
+        id=1,
+        position=1,
+        slug="who-am-i",
+        title="Who Am I?",
+        assessment_instructions="Speak clearly.",
+        passing_percentage=60.0,
+        min_duration_sec=15,
+        max_duration_sec=120,
+    )
+    added = []
+
+    class _ConcurrentFirstAttemptSession:
+        def __init__(self):
+            self.exec_calls = 0
+            self.commit_calls = 0
+            self.rolled_back = False
+
+        def add(self, obj):
+            added.append(obj)
+
+        async def execute(self, _stmt):
+            self.exec_calls += 1
+            # 1: initial attempt check -> None
+            # 2: progress check -> None
+            # 3: post-IntegrityError attempt check -> None (different submission_id won progress insert)
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def commit(self):
+            self.commit_calls += 1
+            if self.commit_calls == 1:
+                raise IntegrityError("INSERT", {}, Exception("uq_communication_progress_student_unit"))
+
+        async def rollback(self):
+            self.rolled_back = True
+
+        async def refresh(self, _obj):
+            return None
+
+    session = _ConcurrentFirstAttemptSession()
+    repo = CommunicationCRUDRepository(session)  # type: ignore[arg-type]
+    attempt = asyncio.run(
+        repo.create_or_get_attempt(
+            student_id=55,
+            unit=unit1,
+            criteria=[],
+            client_submission_id="33333333-3333-3333-3333-333333333333",
+            audio_object_key="communication/55/unit-1/3333.webm",
+        )
+    )
+    assert session.rolled_back is True
+    assert session.commit_calls == 2
+    assert attempt.client_submission_id == "33333333-3333-3333-3333-333333333333"
+    assert attempt.unit_id == 1
+    assert sum(1 for obj in added if isinstance(obj, CommunicationUnitProgress)) == 1
+    assert sum(1 for obj in added if isinstance(obj, CommunicationAssessmentAttempt)) == 2
