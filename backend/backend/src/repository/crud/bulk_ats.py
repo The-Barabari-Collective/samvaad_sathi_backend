@@ -762,6 +762,7 @@ class BulkATSCRUDRepository:
         course_name: str | None,
         job_description: str,
         filename: str | None,
+        update_filename: bool = True,
         required_skills: list[str] | None = None,
         preferred_skills: list[str] | None = None,
         updated_by: int | None,
@@ -775,7 +776,8 @@ class BulkATSCRUDRepository:
         if course_name is not None:
             record.course_name = course_name
         record.job_description = job_description
-        record.filename = filename
+        if update_filename:
+            record.filename = filename
         if required_skills is not None:
             record.required_skills = required_skills
         if preferred_skills is not None:

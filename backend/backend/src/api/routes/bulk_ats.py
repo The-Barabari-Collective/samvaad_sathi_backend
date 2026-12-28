@@ -916,11 +916,7 @@ async def create_batch(
     parsed_preferred_skills = _parse_skills(preferred_skills)
     normalized_role_description = role_description.strip()
     repo = BulkATSCRUDRepository(session)
-    is_team_lead = (
-        False
-        if is_admin_user(current_user)
-        else bool(await _get_led_team_ids(current_user, session))
-    )
+    is_team_lead = await _is_team_lead_for_jd(current_user, session)
     if normalized_course_id:
         get_jd_fn = getattr(repo, "get_course_default_jd", None)
         default_jd = (
@@ -3159,24 +3155,28 @@ async def upsert_course_default_description(
             status_code=400,
             detail="Job description must be at least 50 characters.",
         )
-    def _normalize_skill_list(raw: list[str] | str | None) -> list[str]:
+    def _normalize_skill_list(raw: list[str] | str | None) -> list[str] | None:
         if raw is None:
-            return []
+            return None
         if isinstance(raw, str):
             return _parse_skills(raw)
         return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
 
-    record = await repo.upsert_course_default_jd(
-        course_id=normalized_course_id,
-        course_name=payload.course_name.strip() if payload.course_name else None,
-        job_description=cleaned_jd,
-        filename=payload.filename.strip() if payload.filename else None,
-        required_skills=_normalize_skill_list(payload.required_skills),
-        preferred_skills=_normalize_skill_list(payload.preferred_skills),
-        updated_by=current_user.id,
-        updated_by_name=current_user.name or current_user.email,
-        updated_by_email=current_user.email,
-    )
+    update_filename = "filename" in payload.model_fields_set
+    upsert_kwargs: dict[str, Any] = {
+        "course_id": normalized_course_id,
+        "course_name": payload.course_name.strip() if payload.course_name else None,
+        "job_description": cleaned_jd,
+        "filename": payload.filename.strip() if payload.filename else None,
+        "required_skills": _normalize_skill_list(payload.required_skills),
+        "preferred_skills": _normalize_skill_list(payload.preferred_skills),
+        "updated_by": current_user.id,
+        "updated_by_name": current_user.name or current_user.email,
+        "updated_by_email": current_user.email,
+    }
+    if not update_filename:
+        upsert_kwargs["update_filename"] = False
+    record = await repo.upsert_course_default_jd(**upsert_kwargs)
     if active_grant is not None:
         resolve_fn = getattr(repo, "resolve_course_jd_request", None)
         if callable(resolve_fn):
