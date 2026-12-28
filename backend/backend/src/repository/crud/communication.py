@@ -23,60 +23,6 @@ from src.models.schemas.communication import (
 )
 from src.repository.crud.base import BaseCRUDRepository
 
-UNIT_1_DEFAULT_CRITERIA: tuple[dict, ...] = (
-    {
-        "criterion_key": "verbal_self_intro",
-        "label": "Self-Introduction & Verbal Communication",
-        "method": "llm_rubric",
-        "weight": 35.0,
-        "rubric_text": (
-            "Evaluate whether the student clearly introduces their name, educational or "
-            "personal background, and key skills/interests using understandable sentences."
-        ),
-        "config_json": {},
-        "sort_order": 1,
-    },
-    {
-        "criterion_key": "confidence",
-        "label": "Confidence",
-        "method": "llm_rubric",
-        "weight": 20.0,
-        "rubric_text": (
-            "Evaluate communication confidence based on direct, assertive phrasing and "
-            "steady speech delivery metrics (low hesitation and controlled pace)."
-        ),
-        "config_json": {},
-        "sort_order": 2,
-    },
-    {
-        "criterion_key": "wpm",
-        "label": "Speaking Pace (WPM)",
-        "method": "formula_wpm",
-        "weight": 15.0,
-        "rubric_text": "",
-        "config_json": {"ideal_min_wpm": 110, "ideal_max_wpm": 150},
-        "sort_order": 3,
-    },
-    {
-        "criterion_key": "pause_control",
-        "label": "Pause Control",
-        "method": "formula_pacing",
-        "weight": 15.0,
-        "rubric_text": "",
-        "config_json": {"max_long_pause_sec": 2.0},
-        "sort_order": 4,
-    },
-    {
-        "criterion_key": "filler_words",
-        "label": "Filler Words",
-        "method": "formula_filler",
-        "weight": 15.0,
-        "rubric_text": "",
-        "config_json": {"filler_terms": ["um", "uh", "you know", "actually"]},
-        "sort_order": 5,
-    },
-)
-
 
 class CommunicationCRUDRepository(BaseCRUDRepository):
     """Database operations for English Communication authoring and publishing."""
@@ -143,7 +89,6 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         payload: CommunicationUnitCreateRequest,
         *,
         created_by: int | None,
-        seed_unit_1_defaults: bool = False,
     ) -> tuple[CommunicationUnit, list[CommunicationUnitCriterion]]:
         unit = CommunicationUnit(
             position=payload.position,
@@ -160,17 +105,9 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             status="draft",
             created_by=created_by,
         )
-        self.async_session.add(unit)
-        await self.async_session.flush()
-
-        criteria: list[CommunicationUnitCriterion] = []
-        if seed_unit_1_defaults and payload.position == 1:
-            for item in UNIT_1_DEFAULT_CRITERIA:
-                row = CommunicationUnitCriterion(unit_id=unit.id, is_active=True, **item)
-                self.async_session.add(row)
-                criteria.append(row)
-
         try:
+            self.async_session.add(unit)
+            await self.async_session.flush()
             await self.async_session.commit()
         except IntegrityError as exc:
             await self.async_session.rollback()
@@ -178,9 +115,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
                 f"A unit at position {payload.position} or slug '{payload.slug}' already exists."
             ) from exc
         await self.async_session.refresh(unit)
-        for row in criteria:
-            await self.async_session.refresh(row)
-        return unit, criteria
+        return unit, []
 
     async def update_unit(
         self,
@@ -332,9 +267,15 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         return [(u, by_unit.get(u.id)) for u in units]
 
     async def is_unit_unlocked_for_student(
-        self, student_id: int, unit: CommunicationUnit
+        self,
+        student_id: int,
+        unit: CommunicationUnit,
+        *,
+        unit_prog: CommunicationUnitProgress | None = None,
     ) -> bool:
         if unit.position == 1:
+            return True
+        if unit_prog is not None and unit_prog.status != "locked":
             return True
         prev_unit = (
             await self.async_session.execute(
@@ -357,7 +298,18 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
                 )
             )
         ).scalar_one_or_none()
-        return prev_prog is not None and prev_prog.status == "completed"
+        if prev_prog is not None and prev_prog.status == "completed":
+            return True
+        if unit_prog is None:
+            unit_prog = (
+                await self.async_session.execute(
+                    sa.select(CommunicationUnitProgress).where(
+                        CommunicationUnitProgress.student_id == student_id,
+                        CommunicationUnitProgress.unit_id == unit.id,
+                    )
+                )
+            ).scalar_one_or_none()
+        return unit_prog is not None and unit_prog.status != "locked"
 
     async def get_published_unit_by_slug_for_student(
         self, student_id: int, slug: str
@@ -468,12 +420,14 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
     async def mark_lesson_completed(
         self, student_id: int, unit: CommunicationUnit
     ) -> CommunicationUnitProgress:
+        unit_id = unit.id
+        unit_position = unit.position
         now = datetime.datetime.now(datetime.timezone.utc)
         stmt = (
             sa.select(CommunicationUnitProgress)
             .where(
                 CommunicationUnitProgress.student_id == student_id,
-                CommunicationUnitProgress.unit_id == unit.id,
+                CommunicationUnitProgress.unit_id == unit_id,
             )
             .with_for_update()
         )
@@ -482,7 +436,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         if prog is None:
             prog = CommunicationUnitProgress(
                 student_id=student_id,
-                unit_id=unit.id,
+                unit_id=unit_id,
                 status="in_progress",
                 lesson_completed=True,
                 unlocked_at=now,
@@ -490,7 +444,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             self.async_session.add(prog)
         else:
             await self._apply_lesson_completed(
-                prog, unit_position=unit.position, now=now
+                prog, unit_position=unit_position, now=now
             )
 
         try:
@@ -499,7 +453,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             await self.async_session.rollback()
             prog = (await self.async_session.execute(stmt)).scalar_one()
             await self._apply_lesson_completed(
-                prog, unit_position=unit.position, now=now
+                prog, unit_position=unit_position, now=now
             )
             await self.async_session.commit()
         await self.async_session.refresh(prog)
@@ -533,9 +487,10 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         client_submission_id: str,
         audio_object_key: str,
     ) -> CommunicationAssessmentAttempt:
+        unit_id = unit.id
         existing = await self._get_attempt_by_submission_id(
             student_id=student_id,
-            unit_id=unit.id,
+            unit_id=unit_id,
             client_submission_id=client_submission_id,
         )
         if existing is not None:
@@ -546,7 +501,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             await self.async_session.execute(
                 sa.select(CommunicationUnitProgress).where(
                     CommunicationUnitProgress.student_id == student_id,
-                    CommunicationUnitProgress.unit_id == unit.id,
+                    CommunicationUnitProgress.unit_id == unit_id,
                 )
             )
         ).scalar_one_or_none()
@@ -554,7 +509,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             self.async_session.add(
                 CommunicationUnitProgress(
                     student_id=student_id,
-                    unit_id=unit.id,
+                    unit_id=unit_id,
                     status="in_progress",
                     lesson_completed=False,
                     unlocked_at=now,
@@ -585,7 +540,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
         def _build_attempt() -> CommunicationAssessmentAttempt:
             return CommunicationAssessmentAttempt(
                 student_id=student_id,
-                unit_id=unit.id,
+                unit_id=unit_id,
                 client_submission_id=client_submission_id,
                 audio_object_key=audio_object_key,
                 status="started",
@@ -600,7 +555,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
             await self.async_session.rollback()
             existing = await self._get_attempt_by_submission_id(
                 student_id=student_id,
-                unit_id=unit.id,
+                unit_id=unit_id,
                 client_submission_id=client_submission_id,
             )
             if existing is not None:
@@ -616,7 +571,7 @@ class CommunicationCRUDRepository(BaseCRUDRepository):
                 await self.async_session.rollback()
                 existing = await self._get_attempt_by_submission_id(
                     student_id=student_id,
-                    unit_id=unit.id,
+                    unit_id=unit_id,
                     client_submission_id=client_submission_id,
                 )
                 if existing is not None:

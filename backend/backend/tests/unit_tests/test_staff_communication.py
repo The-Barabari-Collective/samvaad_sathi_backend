@@ -53,9 +53,13 @@ def _make_criterion(cid: int, key: str, weight: float, method: str = "llm_rubric
 
 
 def _build_test_client():
+    from src.api.dependencies.auth import get_current_user
+
+    staff_user = SimpleNamespace(id=99, role="admin")
     app = fastapi.FastAPI()
     app.include_router(staff_comm_router)
-    app.dependency_overrides[get_current_creator_user] = lambda: SimpleNamespace(id=99, role="admin")
+    app.dependency_overrides[get_current_user] = lambda: staff_user
+    app.dependency_overrides[get_current_creator_user] = lambda: staff_user
     app.dependency_overrides[get_async_session] = lambda: SimpleNamespace()
     return TestClient(app)
 
@@ -265,3 +269,117 @@ def test_rephrase_rubric_accepts_alternate_keys_and_returns_503_on_failure(monke
         },
     )
     assert resp.status_code == 503
+
+
+def test_staff_communication_feature_gate_blocks_view_only_writes_and_students(monkeypatch):
+    from src.api.dependencies.auth import get_current_user
+
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "list_units",
+        AsyncMock(return_value=[]),
+    )
+
+    def _app_for(user_obj):
+        app = fastapi.FastAPI()
+        app.include_router(api_router)
+        app.dependency_overrides[get_current_user] = lambda: user_obj
+        app.dependency_overrides[get_current_creator_user] = lambda: user_obj
+        app.dependency_overrides[get_async_session] = lambda: SimpleNamespace()
+        return TestClient(app)
+
+    view_only_staff = SimpleNamespace(
+        id=10,
+        role="facilitator",
+        _token_role="FACILITATOR",
+        is_admin=False,
+        is_super_admin=False,
+        feature_permissions={"interview_authoring": ["read"]},
+    )
+    view_client = _app_for(view_only_staff)
+    assert view_client.get("/v2/staff/communication/units").status_code == 200
+    assert view_client.post(
+        "/v2/staff/communication/units",
+        json={"position": 1, "slug": "u1", "title": "Unit 1"},
+    ).status_code == 403
+    assert view_client.put("/v2/staff/communication/units/1", json={"title": "Updated"}).status_code == 403
+    assert view_client.put("/v2/staff/communication/units/1/criteria", json={"criteria": []}).status_code == 403
+    assert view_client.post("/v2/staff/communication/units/1/publish").status_code == 403
+    assert view_client.post("/v2/staff/communication/units/1/archive").status_code == 403
+    assert view_client.post(
+        "/v2/staff/communication/rubric/rephrase",
+        json={"criterionLabel": "Self-Intro", "rubricText": "check clarity"},
+    ).status_code == 403
+
+    author_no_publish = SimpleNamespace(
+        id=11,
+        role="creator",
+        _token_role="CREATOR",
+        is_admin=False,
+        is_super_admin=False,
+        feature_permissions={"interview_authoring": ["read", "create", "update"]},
+    )
+    assert _app_for(author_no_publish).post("/v2/staff/communication/units/1/publish").status_code == 403
+
+    student = SimpleNamespace(
+        id=12,
+        role="student",
+        _token_role="STUDENT",
+        is_admin=False,
+        is_super_admin=False,
+        feature_permissions=None,
+    )
+    assert _app_for(student).get("/v2/staff/communication/units").status_code == 403
+
+
+def test_staff_rephrase_route_enforces_rate_limit(monkeypatch):
+    from src.api.dependencies import rate_limit as rate_limit_module
+
+    class _OverLimitRedis:
+        async def incr(self, _key: str) -> int:
+            return 61
+
+        async def expire(self, _key: str, _seconds: int) -> None:
+            return None
+
+    monkeypatch.setattr(rate_limit_module.async_redis, "client", _OverLimitRedis())
+    client = _build_test_client()
+    resp = client.post(
+        "/v2/staff/communication/rubric/rephrase",
+        json={"criterionLabel": "Self-Intro", "rubricText": "check clarity"},
+    )
+    assert resp.status_code == 429
+
+
+def test_create_unit_handles_integrity_error_on_flush_and_no_unused_defaults():
+    import asyncio
+    import inspect
+    import pytest
+    from sqlalchemy.exc import IntegrityError
+    from src.models.schemas.communication import CommunicationUnitCreateRequest
+    from src.repository.crud import communication as comm_crud_mod
+
+    assert not hasattr(comm_crud_mod, "UNIT_1_DEFAULT_CRITERIA")
+    assert "seed_unit_1_defaults" not in inspect.signature(CommunicationCRUDRepository.create_unit).parameters
+
+    fake_session = SimpleNamespace(
+        add=lambda _row: None,
+        flush=AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("duplicate"))),
+        commit=AsyncMock(),
+        rollback=AsyncMock(),
+        refresh=AsyncMock(),
+    )
+    repo = CommunicationCRUDRepository(fake_session)  # type: ignore[arg-type]
+    payload = CommunicationUnitCreateRequest(
+        position=1,
+        slug="unit-1",
+        title="Who Am I?",
+        intro_content="Intro content",
+        tips_json=["Tip 1"],
+        assessment_instructions="Introduce yourself clearly.",
+    )
+
+    with pytest.raises(ValueError, match="already exists"):
+        asyncio.run(repo.create_unit(payload, created_by=1))
+    fake_session.rollback.assert_awaited_once()
+    fake_session.commit.assert_not_awaited()

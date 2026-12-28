@@ -5,6 +5,7 @@ from __future__ import annotations
 import fastapi
 
 from src.api.dependencies.auth import get_current_user
+from src.api.dependencies.rate_limit import student_action_limit
 from src.api.dependencies.repository import get_repository
 from src.models.schemas.communication import (
     AttemptCreateRequest,
@@ -21,7 +22,10 @@ from src.models.schemas.communication import (
     resolve_evaluator_kind,
 )
 from src.repository.crud.communication import CommunicationCRUDRepository
-from src.services.communication_evaluator import create_presigned_audio_upload_url
+from src.services.communication_evaluator import (
+    MAX_AUDIO_BYTES,
+    create_presigned_audio_upload_url,
+)
 from src.worker.queue import clear_completed_job, enqueue_job, get_job_status
 
 router = fastapi.APIRouter(prefix="/v2/communication", tags=["communication"])
@@ -217,7 +221,12 @@ async def update_student_progress(
     )
 
 
-@router.post("/units/{slug}/attempts", response_model=AttemptCreateResponse, status_code=201)
+@router.post(
+    "/units/{slug}/attempts",
+    response_model=AttemptCreateResponse,
+    status_code=201,
+    dependencies=[fastapi.Depends(student_action_limit("communication_attempt", limit=60))],
+)
 async def create_assessment_attempt(
     slug: str,
     payload: AttemptCreateRequest,
@@ -257,18 +266,26 @@ async def create_assessment_attempt(
             status_code=409,
             detail=f"Cannot upload audio for an attempt in '{attempt.status}' status.",
         )
-    upload_url = create_presigned_audio_upload_url(
+    presigned = create_presigned_audio_upload_url(
         attempt.audio_object_key or object_key, content_type=payload.content_type
     )
     return AttemptCreateResponse(
         attempt_id=attempt.id,
         status=attempt.status,  # type: ignore[arg-type]
         audio_object_key=attempt.audio_object_key or object_key,
-        upload_url=upload_url,
+        upload_url=str(presigned["url"]),
+        upload_fields={
+            str(k): str(v) for k, v in dict(presigned.get("fields") or {}).items()
+        },
+        max_audio_bytes=MAX_AUDIO_BYTES,
     )
 
 
-@router.post("/attempts/{attempt_id}/submit", response_model=AttemptResultResponse)
+@router.post(
+    "/attempts/{attempt_id}/submit",
+    response_model=AttemptResultResponse,
+    dependencies=[fastapi.Depends(student_action_limit("communication_submit", limit=60))],
+)
 async def submit_assessment_attempt(
     attempt_id: int,
     payload: AttemptSubmitRequest,

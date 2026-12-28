@@ -51,11 +51,12 @@ def require_permission(policy, feature, operation):
 
 
 def route_operation(method, path):
-    if path.rstrip("/").endswith("/finalize"):
+    normalized = path.rstrip("/")
+    if normalized.endswith("/finalize") or normalized.endswith("/publish"):
         return "publish"
-    if path.rstrip("/").endswith("/archive"):
+    if normalized.endswith("/archive"):
         return "delete"
-    if path.rstrip("/").endswith("/export"):
+    if normalized.endswith("/export"):
         return "export"
     if method in {"GET", "HEAD", "OPTIONS"}:
         return "read"

@@ -6,6 +6,7 @@ import fastapi
 import pydantic
 
 from src.api.dependencies.admin import get_current_creator_user
+from src.api.dependencies.rate_limit import rate_limiter
 from src.api.dependencies.repository import get_repository
 from src.models.db.communication import CommunicationUnit, CommunicationUnitCriterion
 from src.models.schemas.communication import (
@@ -207,7 +208,19 @@ class _RephrasedRubricOutput(pydantic.BaseModel):
     )
 
 
-@router.post("/rubric/rephrase", response_model=RubricRephraseResponse)
+@router.post(
+    "/rubric/rephrase",
+    response_model=RubricRephraseResponse,
+    dependencies=[
+        fastapi.Depends(
+            rate_limiter(
+                key_prefix="staff:communication_rubric_rephrase",
+                limit=60,
+                window_seconds=3600,
+            )
+        )
+    ],
+)
 async def rephrase_rubric_with_ai(
     payload: RubricRephraseRequest,
     current_user=fastapi.Depends(get_current_creator_user),
@@ -235,6 +248,8 @@ async def rephrase_rubric_with_ai(
             user_content=user_content,
             temperature=0.2,
             max_tokens=450,
+            timeout=30.0,
+            max_retries=1,
         )
     except Exception as exc:
         raise fastapi.HTTPException(

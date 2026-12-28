@@ -1422,3 +1422,495 @@ def test_create_or_get_attempt_recovers_when_concurrent_progress_insert_wins():
     assert attempt.unit_id == 1
     assert sum(1 for obj in added if isinstance(obj, CommunicationUnitProgress)) == 1
     assert sum(1 for obj in added if isinstance(obj, CommunicationAssessmentAttempt)) == 2
+
+
+def test_evaluate_pipeline_releases_db_session_before_slow_io():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    snapshot = {
+        "unit_config": {
+            "assessment_instructions": "Introduce yourself.",
+            "passing_percentage": 60.0,
+            "min_duration_sec": 15,
+            "max_duration_sec": 120,
+        },
+        "criteria": [
+            {
+                "id": 3,
+                "criterion_key": "wpm",
+                "label": "WPM",
+                "method": "formula_wpm",
+                "weight": 100.0,
+                "rubric_text": "",
+                "config_json": {},
+            }
+        ],
+    }
+    attempt = CommunicationAssessmentAttempt(
+        id=77,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-77",
+        audio_object_key="communication/55/unit-1/sub-77.webm",
+        status="submitted",
+        criteria_snapshot_json=snapshot,
+        created_at=now,
+    )
+    unit1 = CommunicationUnit(
+        id=1, position=1, slug="u1", title="U1", passing_percentage=60.0, assessment_instructions="Intro"
+    )
+    prog1 = CommunicationUnitProgress(
+        id=201, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=True
+    )
+
+    events = []
+    sessions = []
+
+    class _ShortSession:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.calls = 0
+            self.closed = False
+            self.committed = False
+            self.added = []
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            if self.idx == 1:
+                mapping = {1: attempt.id, 2: attempt, 3: unit1}
+                val = mapping.get(self.calls)
+                return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+            mapping = {1: attempt, 2: prog1, 3: None}
+            val = mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            self.committed = True
+            events.append(f"s{self.idx}_commit")
+
+        async def rollback(self):
+            events.append(f"s{self.idx}_rollback")
+
+        async def close(self):
+            self.closed = True
+            events.append(f"s{self.idx}_close")
+
+    def _factory():
+        s = _ShortSession(len(sessions) + 1)
+        sessions.append(s)
+        events.append(f"s{s.idx}_open")
+        return s  # type: ignore[return-value]
+
+    async def _fake_audio(_key):
+        events.append("audio")
+        assert sessions[0].committed is True
+        assert sessions[0].closed is True
+        assert len(sessions) == 1
+        return b"audio"
+
+    words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
+
+    async def _fake_stt(_bytes, _name, language="en"):
+        events.append("stt")
+        assert len(sessions) == 1
+        return {"text": "hello " * 60, "words": words, "duration": 30.0}, None, 10, "whisper-1"
+
+    asyncio.run(
+        evaluate_attempt_pipeline(
+            None,
+            77,
+            session_factory=_factory,
+            audio_loader=_fake_audio,
+            transcriber=_fake_stt,
+        )
+    )
+
+    assert len(sessions) == 2
+    assert sessions[0].closed is True
+    assert sessions[1].committed is True
+    assert sessions[1].closed is True
+    assert attempt.status == "scored"
+    assert events.index("s1_close") < events.index("audio") < events.index("stt") < events.index("s2_open")
+
+
+def test_is_unit_unlocked_keeps_started_or_completed_unit_open_when_earlier_unit_published():
+    unit2 = CommunicationUnit(id=2, position=2, slug="u2", title="U2", status="published")
+    unit3 = CommunicationUnit(id=3, position=3, slug="u3", title="U3", status="published")
+
+    for existing_status in ("completed", "in_progress", "not_started"):
+        unit3_prog = CommunicationUnitProgress(
+            id=30, student_id=55, unit_id=3, status=existing_status
+        )
+
+        class _UnlockedSession:
+            def __init__(self, target_prog):
+                self.calls = 0
+                self.target_prog = target_prog
+
+            async def execute(self, _stmt):
+                self.calls += 1
+                mapping = {
+                    1: unit2,             # prev_unit (newly published Unit 2)
+                    2: None,              # prev_prog (not yet started/completed)
+                    3: self.target_prog,  # existing progress on Unit 3
+                }
+                val = mapping.get(self.calls)
+                return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        repo = CommunicationCRUDRepository(_UnlockedSession(unit3_prog))  # type: ignore[arg-type]
+        assert asyncio.run(repo.is_unit_unlocked_for_student(55, unit3)) is True
+
+    # Without prior progress (or explicitly locked), Unit 3 remains locked until Unit 2 completes.
+    for locked_prog in (None, CommunicationUnitProgress(id=31, student_id=55, unit_id=3, status="locked")):
+        class _LockedSession:
+            def __init__(self, target_prog):
+                self.calls = 0
+                self.target_prog = target_prog
+
+            async def execute(self, _stmt):
+                self.calls += 1
+                mapping = {1: unit2, 2: None, 3: self.target_prog}
+                val = mapping.get(self.calls)
+                return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        repo_locked = CommunicationCRUDRepository(_LockedSession(locked_prog))  # type: ignore[arg-type]
+        assert asyncio.run(repo_locked.is_unit_unlocked_for_student(55, unit3)) is False
+
+
+def test_concurrent_integrity_error_recovery_does_not_access_expired_unit_after_rollback():
+    from sqlalchemy.exc import IntegrityError
+
+    class _ExpireOnRollbackUnit:
+        def __init__(self):
+            self.expired = False
+            self.assessment_instructions = "Speak clearly."
+            self.passing_percentage = 60.0
+            self.min_duration_sec = 15
+            self.max_duration_sec = 120
+
+        @property
+        def id(self):
+            if self.expired:
+                raise RuntimeError("unit.id accessed after rollback")
+            return 1
+
+        @property
+        def position(self):
+            if self.expired:
+                raise RuntimeError("unit.position accessed after rollback")
+            return 1
+
+    guarded_unit = _ExpireOnRollbackUnit()
+    winner_prog = CommunicationUnitProgress(
+        id=10,
+        student_id=55,
+        unit_id=1,
+        status="in_progress",
+        lesson_completed=False,
+        assessment_passed=True,
+    )
+
+    class _ExpiringLessonSession:
+        def __init__(self):
+            self.exec_calls = 0
+            self.commit_calls = 0
+
+        def add(self, _obj):
+            return None
+
+        async def execute(self, _stmt):
+            self.exec_calls += 1
+            if self.exec_calls == 1:
+                return SimpleNamespace(scalar_one_or_none=lambda: None)
+            if self.exec_calls == 2:
+                return SimpleNamespace(scalar_one=lambda: winner_prog)
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def commit(self):
+            self.commit_calls += 1
+            if self.commit_calls == 1:
+                raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+
+        async def rollback(self):
+            guarded_unit.expired = True
+
+        async def refresh(self, _obj):
+            return None
+
+    repo_lesson = CommunicationCRUDRepository(_ExpiringLessonSession())  # type: ignore[arg-type]
+    prog = asyncio.run(repo_lesson.mark_lesson_completed(55, guarded_unit))  # type: ignore[arg-type]
+    assert prog.lesson_completed is True
+
+    guarded_unit.expired = False
+
+    class _ExpiringAttemptSession:
+        def __init__(self):
+            self.commit_calls = 0
+
+        def add(self, _obj):
+            return None
+
+        async def execute(self, _stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def commit(self):
+            self.commit_calls += 1
+            if self.commit_calls == 1:
+                raise IntegrityError("INSERT", {}, Exception("uq_communication_progress_student_unit"))
+
+        async def rollback(self):
+            guarded_unit.expired = True
+
+        async def refresh(self, _obj):
+            return None
+
+    repo_attempt = CommunicationCRUDRepository(_ExpiringAttemptSession())  # type: ignore[arg-type]
+    attempt = asyncio.run(
+        repo_attempt.create_or_get_attempt(
+            student_id=55,
+            unit=guarded_unit,  # type: ignore[arg-type]
+            criteria=[],
+            client_submission_id="44444444-4444-4444-4444-444444444444",
+            audio_object_key="communication/55/unit-1/4444.webm",
+        )
+    )
+    assert attempt.unit_id == 1
+
+
+def test_evaluate_pipeline_marks_attempt_failed_on_timeout_budget():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    snapshot = {
+        "unit_config": {
+            "assessment_instructions": "Introduce yourself.",
+            "passing_percentage": 60.0,
+            "min_duration_sec": 15,
+            "max_duration_sec": 120,
+        },
+        "criteria": [
+            {
+                "id": 1,
+                "criterion_key": "verbal",
+                "label": "Verbal",
+                "method": "llm_rubric",
+                "weight": 100.0,
+                "rubric_text": "Speak clearly.",
+                "config_json": {},
+            }
+        ],
+    }
+    attempt = CommunicationAssessmentAttempt(
+        id=88,
+        student_id=55,
+        unit_id=1,
+        client_submission_id="sub-88",
+        audio_object_key="communication/55/unit-1/sub-88.webm",
+        status="submitted",
+        criteria_snapshot_json=snapshot,
+        created_at=now,
+    )
+    unit1 = CommunicationUnit(
+        id=1, position=1, slug="u1", title="U1", passing_percentage=60.0, assessment_instructions="Intro"
+    )
+
+    class _TimeoutSession:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.calls = 0
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            if self.idx in {1, 2}:  # claim sessions
+                mapping = {1: attempt.id, 2: attempt, 3: unit1}
+                val = mapping.get(self.calls)
+                return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+            return SimpleNamespace(scalar_one_or_none=lambda: attempt)
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+        async def close(self):
+            return None
+
+    created = []
+
+    def _factory():
+        s = _TimeoutSession(len(created) + 1)
+        created.append(s)
+        return s  # type: ignore[return-value]
+
+    async def _fake_audio(_key):
+        return b"audio"
+
+    words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
+
+    async def _fake_stt(_bytes, _name, language="en"):
+        return {"text": "hello " * 60, "words": words, "duration": 30.0}, None, 10, "whisper-1"
+
+    async def _slow_llm(**_kwargs):
+        await asyncio.sleep(0.3)
+        return 80.0, {}, "Good", "gpt-4o-mini"
+
+    with pytest.raises(TransientEvaluationError) as exc_info:
+        asyncio.run(
+            evaluate_attempt_pipeline(
+                None,
+                88,
+                session_factory=_factory,
+                job_try=1,
+                max_tries=2,
+                pipeline_timeout=0.05,
+                audio_loader=_fake_audio,
+                transcriber=_fake_stt,
+                llm_evaluator=_slow_llm,
+            )
+        )
+    assert exc_info.value.code == "EVALUATION_TIMEOUT"
+
+    asyncio.run(
+        evaluate_attempt_pipeline(
+            None,
+            88,
+            session_factory=_factory,
+            job_try=2,
+            max_tries=2,
+            pipeline_timeout=0.05,
+            audio_loader=_fake_audio,
+            transcriber=_fake_stt,
+            llm_evaluator=_slow_llm,
+        )
+    )
+    assert attempt.status == "failed"
+    assert attempt.failure_code == "EVALUATION_TIMEOUT"
+
+
+def test_evaluate_llm_evaluators_use_bounded_timeout_and_retries(monkeypatch):
+    from src.services.communication_evaluator import (
+        COMMUNICATION_LLM_MAX_RETRIES,
+        COMMUNICATION_LLM_TIMEOUT_SECONDS,
+        evaluate_llm_criterion,
+    )
+
+    captured_kwargs = []
+    fake_rubric = SimpleNamespace(score=82.0, feedback="Clear speech.", evidence_quotes=["hello"])
+
+    async def _fake_structured(*_args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return fake_rubric, None, 50, "gpt-4o-mini"
+
+    monkeypatch.setattr(evaluator_module, "structured_output", _fake_structured)
+    asyncio.run(
+        evaluate_llm_criterion(
+            criterion_label="Verbal",
+            rubric_text="Speak clearly.",
+            assessment_instructions="Intro",
+            transcript="hello world",
+            delivery_stats={},
+        )
+    )
+    assert captured_kwargs[-1]["timeout"] == COMMUNICATION_LLM_TIMEOUT_SECONDS
+    assert captured_kwargs[-1]["max_retries"] == COMMUNICATION_LLM_MAX_RETRIES
+
+
+@pytest.mark.rate_limited
+def test_student_communication_ai_routes_enforce_rate_limits(monkeypatch):
+    from src.api.dependencies import rate_limit as rate_limit_module
+
+    class _OverLimitRedis:
+        async def incr(self, _key: str) -> int:
+            return 61
+
+        async def expire(self, _key: str, _seconds: int) -> None:
+            return None
+
+    monkeypatch.setattr(rate_limit_module.async_redis, "client", _OverLimitRedis())
+    client = _build_student_client()
+
+    resp_attempt = client.post(
+        "/v2/communication/units/who-am-i/attempts",
+        json={
+            "clientSubmissionId": "55555555-5555-5555-5555-555555555555",
+            "contentType": "audio/webm",
+        },
+    )
+    assert resp_attempt.status_code == 429
+
+    resp_submit = client.post("/v2/communication/attempts/15/submit", json={})
+    assert resp_submit.status_code == 429
+
+
+def test_create_attempt_issues_presigned_post_with_size_limit(monkeypatch):
+    from unittest.mock import MagicMock
+    from src.services.communication_evaluator import (
+        MAX_AUDIO_BYTES,
+        create_presigned_audio_upload_url,
+    )
+
+    fake_client = MagicMock()
+    fake_client.generate_presigned_post.return_value = {
+        "url": "https://bucket.s3.ap-south-1.amazonaws.com",
+        "fields": {
+            "key": "Samvaad-Saathi/communication/55/unit-2/sub.webm",
+            "Content-Type": "audio/webm",
+            "policy": "encoded-policy",
+            "x-amz-signature": "sig",
+        },
+    }
+    monkeypatch.setattr(
+        evaluator_module,
+        "load_storage_configuration",
+        lambda: SimpleNamespace(bucket="bucket", client_options={"region_name": "ap-south-1"}),
+    )
+    monkeypatch.setattr(evaluator_module.boto3, "client", lambda *_a, **_kw: fake_client)
+
+    presigned = create_presigned_audio_upload_url(
+        "Samvaad-Saathi/communication/55/unit-2/sub.webm", content_type="audio/webm"
+    )
+    assert presigned["url"] == "https://bucket.s3.ap-south-1.amazonaws.com"
+    call_kwargs = fake_client.generate_presigned_post.call_args.kwargs
+    assert ["content-length-range", 1, MAX_AUDIO_BYTES] in call_kwargs["Conditions"]
+    assert {"Content-Type": "audio/webm"} in call_kwargs["Conditions"]
+
+    unit2 = SimpleNamespace(id=2, position=2, slug="my-world", title="My World")
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "get_published_unit_by_slug_for_student",
+        AsyncMock(return_value=(unit2, [], None, True)),
+    )
+    monkeypatch.setattr(
+        CommunicationCRUDRepository,
+        "create_or_get_attempt",
+        AsyncMock(
+            return_value=CommunicationAssessmentAttempt(
+                id=14,
+                student_id=55,
+                unit_id=2,
+                client_submission_id="66666666-6666-6666-6666-666666666666",
+                audio_object_key="Samvaad-Saathi/communication/55/unit-2/6666.webm",
+                status="started",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        student_comm_module,
+        "create_presigned_audio_upload_url",
+        lambda *_a, **_kw: presigned,
+    )
+
+    client = _build_student_client()
+    resp = client.post(
+        "/v2/communication/units/my-world/attempts",
+        json={
+            "clientSubmissionId": "66666666-6666-6666-6666-666666666666",
+            "contentType": "audio/webm",
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["uploadUrl"] == "https://bucket.s3.ap-south-1.amazonaws.com"
+    assert body["uploadFields"]["policy"] == "encoded-policy"
+    assert body["maxAudioBytes"] == MAX_AUDIO_BYTES

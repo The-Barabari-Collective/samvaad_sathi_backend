@@ -501,12 +501,14 @@ class AttemptCreateRequest(BaseSchemaModel):
 
 
 class AttemptCreateResponse(BaseSchemaModel):
-    """Created attempt with presigned S3 upload URL for audio."""
+    """Created attempt with presigned S3 POST upload target and signed form fields."""
 
     attempt_id: int
     status: AttemptStatus
     audio_object_key: str
     upload_url: str
+    upload_fields: dict[str, str] = pydantic.Field(default_factory=dict)
+    max_audio_bytes: int = 25 * 1024 * 1024
 
 
 class AttemptSubmitRequest(BaseSchemaModel):

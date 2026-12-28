@@ -6,7 +6,7 @@ import asyncio
 import datetime
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 import boto3
 from botocore.exceptions import ClientError
@@ -43,6 +43,11 @@ MAX_EVALUATOR_VERSION_LEN = 32
 STAR_PROMPT_VERSION = "star-v1"
 DEFAULT_FILLER_TERMS = ("um", "uh", "you know", "actually", "basically")
 MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
+# Keep individual LLM scoring calls and the full I/O phase well under arq's 300s job
+# timeout so stalled AI calls transition the attempt to 'failed' instead of being killed.
+COMMUNICATION_LLM_TIMEOUT_SECONDS = 45.0
+COMMUNICATION_LLM_MAX_RETRIES = 1
+EVALUATION_PIPELINE_TIMEOUT_SECONDS = 240.0
 ALLOWED_AUDIO_CONTENT_TYPES = frozenset(
     {
         "audio/webm",
@@ -97,17 +102,19 @@ def create_presigned_audio_upload_url(
     *,
     content_type: str = "audio/webm",
     expires_in: int = 900,
-) -> str:
-    """Generate a short-lived S3 presigned PUT URL for a student's audio recording."""
+    max_bytes: int = MAX_AUDIO_BYTES,
+) -> dict[str, Any]:
+    """Generate a short-lived S3 presigned POST policy enforcing max file size."""
     cfg = load_storage_configuration()
     client = boto3.client("s3", **cfg.client_options)
-    return client.generate_presigned_url(
-        "put_object",
-        Params={
-            "Bucket": cfg.bucket,
-            "Key": object_key,
-            "ContentType": content_type,
-        },
+    return client.generate_presigned_post(
+        Bucket=cfg.bucket,
+        Key=object_key,
+        Fields={"Content-Type": content_type},
+        Conditions=[
+            {"Content-Type": content_type},
+            ["content-length-range", 1, max_bytes],
+        ],
         ExpiresIn=expires_in,
     )
 
@@ -319,6 +326,8 @@ async def evaluate_llm_criterion(
         user_content=user_payload,
         temperature=0.0,
         max_tokens=600,
+        timeout=COMMUNICATION_LLM_TIMEOUT_SECONDS,
+        max_retries=COMMUNICATION_LLM_MAX_RETRIES,
     )
     if result is None:
         logger.warning(
@@ -423,6 +432,8 @@ async def evaluate_llm_star_criterion(
         user_content=user_payload,
         temperature=0.0,
         max_tokens=1100,
+        timeout=COMMUNICATION_LLM_TIMEOUT_SECONDS,
+        max_retries=COMMUNICATION_LLM_MAX_RETRIES,
     )
     if result is None:
         logger.warning(
@@ -560,21 +571,25 @@ async def _claim_attempt_for_processing(
     ).scalar_one_or_none()
 
 
-async def evaluate_attempt_pipeline(
+async def _load_claim_and_snapshot(
     session: AsyncSession,
     attempt_id: int,
     *,
-    job_try: int = 1,
-    max_tries: int = 2,
-    audio_loader=download_audio_bytes,
-    transcriber=transcribe_audio_with_whisper,
-    llm_evaluator=evaluate_llm_criterion,
-    star_evaluator=evaluate_llm_star_criterion,
-) -> None:
-    """Claim attempt atomically, transcribe, score, and unlock Unit N+1 on pass."""
+    job_try: int,
+) -> tuple[
+    CommunicationAssessmentAttempt,
+    int,
+    int,
+    int,
+    str,
+    float | None,
+    dict[str, Any],
+    list[dict[str, Any]],
+] | None:
+    """Claim attempt, extract snapshot & unit config, validate criteria, and release DB txn."""
     attempt = await _claim_attempt_for_processing(session, attempt_id, job_try=job_try)
     if attempt is None:
-        return
+        return None
 
     unit = (
         await session.execute(
@@ -583,214 +598,413 @@ async def evaluate_attempt_pipeline(
     ).scalar_one_or_none()
     if unit is None or not attempt.audio_object_key:
         await _mark_attempt_failed(session, attempt, failure_code="INVALID_ATTEMPT")
+        return None
+
+    student_id = int(attempt.student_id)
+    unit_id = int(unit.id)
+    unit_position = int(unit.position)
+    audio_object_key = str(attempt.audio_object_key)
+    fallback_duration = attempt.duration_seconds
+    unit_cfg, criteria = extract_snapshot_config(attempt.criteria_snapshot_json, unit)
+
+    if not criteria:
+        raise PermanentEvaluationError("MISSING_CRITERIA", "No evaluation criteria snapshot.")
+
+    for crit in criteria:
+        cfg = crit.get("config_json") or {}
+        eval_type = resolve_evaluation_type(crit.get("method", ""), cfg)
+        if eval_type == "unsupported":
+            raise PermanentEvaluationError(
+                "UNSUPPORTED_CRITERION_METHOD",
+                f"Unsupported evaluation type: {eval_type}",
+            )
+        if eval_type == "llm_star":
+            _resolve_star_framework_version(cfg)
+            _resolve_star_weights(cfg)
+
+    # Release the read transaction/connection before slow audio, STT, and LLM I/O.
+    await session.commit()
+    return (
+        attempt,
+        student_id,
+        unit_id,
+        unit_position,
+        audio_object_key,
+        fallback_duration,
+        unit_cfg,
+        criteria,
+    )
+
+
+async def _persist_evaluation_results(
+    session: AsyncSession,
+    *,
+    attempt: CommunicationAssessmentAttempt,
+    student_id: int,
+    unit_id: int,
+    unit_position: int,
+    unit_cfg: dict[str, Any],
+    criteria: list[dict[str, Any]],
+    transcript_text: str,
+    words: list[Any],
+    duration_sec: float,
+    computed: dict[int, tuple[float, dict[str, Any], str, str]],
+) -> None:
+    """Persist transcript, criterion scores, progress, and Unit N+1 unlock in a short txn."""
+    attempt.transcript = transcript_text
+    attempt.word_timestamps_json = words
+    attempt.duration_seconds = duration_sec
+
+    total_weighted = 0.0
+    for crit in criteria:
+        cid = int(crit["id"])
+        weight = float(crit["weight"])
+        score, raw, fb, ev_ver = computed[cid]
+        weighted = round((score * weight) / 100.0, 2)
+        total_weighted += weighted
+        session.add(
+            CommunicationCriterionResult(
+                attempt_id=attempt.id,
+                criterion_id=cid,
+                criterion_key=crit["criterion_key"],
+                weight_snapshot=weight,
+                raw_value_json=raw,
+                score=score,
+                weighted_score=weighted,
+                feedback=fb,
+                evaluator_version=str(ev_ver or EVALUATOR_VERSION)[:MAX_EVALUATOR_VERSION_LEN],
+            )
+        )
+
+    final_score = round(total_weighted, 2)
+    passed = final_score >= float(unit_cfg["passing_percentage"])
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    attempt.final_score = final_score
+    attempt.passed = passed
+    attempt.status = "scored"
+    attempt.failure_code = None
+    attempt.completed_at = now
+
+    progress = (
+        await session.execute(
+            sa.select(CommunicationUnitProgress)
+            .where(
+                CommunicationUnitProgress.student_id == student_id,
+                CommunicationUnitProgress.unit_id == unit_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if progress is None:
+        # Never auto-complete lesson if the student hasn't marked it complete.
+        progress = CommunicationUnitProgress(
+            student_id=student_id,
+            unit_id=unit_id,
+            status="in_progress",
+            lesson_completed=False,
+            unlocked_at=now,
+        )
+        session.add(progress)
+
+    if progress.best_score is None or final_score > progress.best_score:
+        progress.best_score = final_score
+    if passed:
+        progress.assessment_passed = True
+
+    if progress.assessment_passed and progress.lesson_completed:
+        progress.status = "completed"
+        if progress.completed_at is None:
+            progress.completed_at = now
+
+        await CommunicationCRUDRepository.ensure_next_unit_unlocked(
+            session,
+            student_id=student_id,
+            unit_position=unit_position,
+            now=now,
+        )
+    else:
+        progress.status = "in_progress"
+
+    await session.commit()
+
+
+async def _mark_attempt_failed_by_id(
+    session: AsyncSession | None,
+    attempt_id: int,
+    *,
+    failure_code: str,
+    session_factory: Callable[[], AsyncSession] | None = None,
+) -> None:
+    if session_factory is not None:
+        err_session = session_factory()
+        try:
+            refreshed = (
+                await err_session.execute(
+                    sa.select(CommunicationAssessmentAttempt).where(
+                        CommunicationAssessmentAttempt.id == attempt_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if refreshed is not None:
+                await _mark_attempt_failed(err_session, refreshed, failure_code=failure_code)
+        finally:
+            await err_session.close()
         return
 
-    try:
-        unit_cfg, criteria = extract_snapshot_config(attempt.criteria_snapshot_json, unit)
-        if not criteria:
-            raise PermanentEvaluationError("MISSING_CRITERIA", "No evaluation criteria snapshot.")
+    assert session is not None
+    refreshed = (
+        await session.execute(
+            sa.select(CommunicationAssessmentAttempt).where(
+                CommunicationAssessmentAttempt.id == attempt_id
+            )
+        )
+    ).scalar_one_or_none()
+    if refreshed is not None:
+        await _mark_attempt_failed(session, refreshed, failure_code=failure_code)
 
-        for crit in criteria:
-            cfg = crit.get("config_json") or {}
-            eval_type = resolve_evaluation_type(crit.get("method", ""), cfg)
-            if eval_type == "unsupported":
+
+async def _run_evaluation_io(
+    *,
+    audio_object_key: str,
+    fallback_duration: float | None,
+    unit_cfg: dict[str, Any],
+    criteria: list[dict[str, Any]],
+    audio_loader,
+    transcriber,
+    llm_evaluator,
+    star_evaluator,
+) -> tuple[str, list[Any], float, dict[int, tuple[float, dict[str, Any], str, str]]]:
+    """Download audio, transcribe, and run deterministic + LLM scoring."""
+    audio_bytes = await audio_loader(audio_object_key)
+    transcription, stt_err, _latency, _stt_model = await transcriber(
+        audio_bytes,
+        audio_object_key.rsplit("/", 1)[-1],
+        language="en",
+    )
+    if stt_err:
+        raise TransientEvaluationError("TRANSCRIPTION_ERROR", stt_err)
+    if not transcription_is_usable(transcription):
+        raise PermanentEvaluationError("NO_USABLE_SPEECH", "No usable speech detected.")
+
+    transcript_text = str((transcription or {}).get("text") or "").strip()
+    words = list((transcription or {}).get("words") or [])
+    word_count = extract_word_count(transcription) or len(transcript_text.split())
+
+    # Authoritative duration from Whisper (or final word timestamp), never client-controlled.
+    authoritative_duration = (
+        (transcription or {}).get("duration")
+        or (words[-1].get("end") if words else None)
+        or fallback_duration
+        or 0.0
+    )
+    duration_sec = float(authoritative_duration)
+
+    if duration_sec < unit_cfg["min_duration_sec"] or duration_sec > unit_cfg["max_duration_sec"]:
+        raise PermanentEvaluationError(
+            "DURATION_OUT_OF_RANGE",
+            f"Recording duration ({duration_sec:.1f}s) must be between "
+            f"{unit_cfg['min_duration_sec']}s and {unit_cfg['max_duration_sec']}s.",
+        )
+
+    # 1. Deterministic delivery metrics first.
+    computed: dict[int, tuple[float, dict[str, Any], str, str]] = {}
+    delivery_stats: dict[str, Any] = {
+        "word_count": word_count,
+        "duration_seconds": round(duration_sec, 1),
+    }
+
+    for crit in criteria:
+        cid = int(crit["id"])
+        method = crit["method"]
+        cfg = crit.get("config_json") or {}
+        if method == "formula_wpm":
+            s, raw, fb = evaluate_wpm(word_count, duration_sec, cfg)
+            delivery_stats["wpm"] = raw.get("wpm")
+            computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
+        elif method == "formula_pacing":
+            s, raw, fb = evaluate_pacing(words, duration_sec, cfg)
+            delivery_stats["long_pause_count"] = raw.get("long_pause_count")
+            computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
+        elif method == "formula_filler":
+            s, raw, fb = evaluate_fillers(transcript_text, duration_sec, cfg)
+            delivery_stats["total_fillers"] = raw.get("total_fillers")
+            computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
+
+    # 2. LLM evaluation (rubric and structured frameworks such as STAR).
+    for crit in criteria:
+        cid = int(crit["id"])
+        cfg = crit.get("config_json") or {}
+        eval_type = resolve_evaluation_type(crit["method"], cfg)
+        if eval_type == "llm_rubric":
+            evaluator = llm_evaluator or LLM_EVALUATORS[("rubric", 1)]
+            s, raw, fb, model_name = await evaluator(
+                criterion_label=crit["label"],
+                rubric_text=crit.get("rubric_text") or "",
+                assessment_instructions=unit_cfg["assessment_instructions"],
+                transcript=transcript_text,
+                delivery_stats=delivery_stats,
+            )
+            computed[cid] = (s, raw, fb, model_name)
+        elif eval_type == "llm_star":
+            version = _resolve_star_framework_version(cfg)
+            kind = resolve_evaluator_kind(crit["method"], cfg) or "star"
+            default_star_fn = LLM_EVALUATORS.get((kind, version))
+            if default_star_fn is None:
                 raise PermanentEvaluationError(
                     "UNSUPPORTED_CRITERION_METHOD",
-                    f"Unsupported evaluation type: {eval_type}",
+                    f"Unsupported evaluation type: {eval_type} (v{version})",
                 )
-            if eval_type == "llm_star":
-                _resolve_star_framework_version(cfg)
-                _resolve_star_weights(cfg)
-
-        audio_bytes = await audio_loader(attempt.audio_object_key)
-        transcription, stt_err, _latency, _stt_model = await transcriber(
-            audio_bytes,
-            attempt.audio_object_key.rsplit("/", 1)[-1],
-            language="en",
-        )
-        if stt_err:
-            raise TransientEvaluationError("TRANSCRIPTION_ERROR", stt_err)
-        if not transcription_is_usable(transcription):
-            raise PermanentEvaluationError("NO_USABLE_SPEECH", "No usable speech detected.")
-
-        transcript_text = str((transcription or {}).get("text") or "").strip()
-        words = list((transcription or {}).get("words") or [])
-        word_count = extract_word_count(transcription) or len(transcript_text.split())
-
-        # Authoritative duration from Whisper (or final word timestamp), never client-controlled.
-        authoritative_duration = (
-            (transcription or {}).get("duration")
-            or (words[-1].get("end") if words else None)
-            or attempt.duration_seconds
-            or 0.0
-        )
-        duration_sec = float(authoritative_duration)
-
-        if duration_sec < unit_cfg["min_duration_sec"] or duration_sec > unit_cfg["max_duration_sec"]:
+            evaluator = (
+                default_star_fn
+                if star_evaluator is None
+                or star_evaluator is evaluate_llm_star_criterion
+                else star_evaluator
+            )
+            s, raw, fb, model_name = await evaluator(
+                criterion_label=crit["label"],
+                rubric_text=crit.get("rubric_text") or "",
+                assessment_instructions=unit_cfg["assessment_instructions"],
+                transcript=transcript_text,
+                delivery_stats=delivery_stats,
+                config_json=cfg,
+            )
+            computed[cid] = (s, raw, fb, model_name)
+        elif cid not in computed:
             raise PermanentEvaluationError(
-                "DURATION_OUT_OF_RANGE",
-                f"Recording duration ({duration_sec:.1f}s) must be between "
-                f"{unit_cfg['min_duration_sec']}s and {unit_cfg['max_duration_sec']}s.",
+                "UNSUPPORTED_CRITERION_METHOD",
+                f"Unsupported evaluation type: {eval_type}",
             )
 
-        attempt.transcript = transcript_text
-        attempt.word_timestamps_json = words
-        attempt.duration_seconds = duration_sec
+    return transcript_text, words, duration_sec, computed
 
-        # 1. Deterministic delivery metrics first.
-        computed: dict[int, tuple[float, dict[str, Any], str, str]] = {}
-        delivery_stats: dict[str, Any] = {
-            "word_count": word_count,
-            "duration_seconds": round(duration_sec, 1),
-        }
 
-        for crit in criteria:
-            cid = int(crit["id"])
-            method = crit["method"]
-            cfg = crit.get("config_json") or {}
-            if method == "formula_wpm":
-                s, raw, fb = evaluate_wpm(word_count, duration_sec, cfg)
-                delivery_stats["wpm"] = raw.get("wpm")
-                computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
-            elif method == "formula_pacing":
-                s, raw, fb = evaluate_pacing(words, duration_sec, cfg)
-                delivery_stats["long_pause_count"] = raw.get("long_pause_count")
-                computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
-            elif method == "formula_filler":
-                s, raw, fb = evaluate_fillers(transcript_text, duration_sec, cfg)
-                delivery_stats["total_fillers"] = raw.get("total_fillers")
-                computed[cid] = (s, raw, fb, EVALUATOR_VERSION)
+async def evaluate_attempt_pipeline(
+    session: AsyncSession | None,
+    attempt_id: int,
+    *,
+    session_factory: Callable[[], AsyncSession] | None = None,
+    job_try: int = 1,
+    max_tries: int = 2,
+    pipeline_timeout: float = EVALUATION_PIPELINE_TIMEOUT_SECONDS,
+    audio_loader=download_audio_bytes,
+    transcriber=transcribe_audio_with_whisper,
+    llm_evaluator=evaluate_llm_criterion,
+    star_evaluator=evaluate_llm_star_criterion,
+) -> None:
+    """Claim attempt atomically, transcribe, score, and unlock Unit N+1 on pass.
 
-        # 2. LLM evaluation (rubric and structured frameworks such as STAR).
-        for crit in criteria:
-            cid = int(crit["id"])
-            cfg = crit.get("config_json") or {}
-            eval_type = resolve_evaluation_type(crit["method"], cfg)
-            if eval_type == "llm_rubric":
-                evaluator = llm_evaluator or LLM_EVALUATORS[("rubric", 1)]
-                s, raw, fb, model_name = await evaluator(
-                    criterion_label=crit["label"],
-                    rubric_text=crit.get("rubric_text") or "",
-                    assessment_instructions=unit_cfg["assessment_instructions"],
-                    transcript=transcript_text,
-                    delivery_stats=delivery_stats,
+    When ``session_factory`` is provided, DB sessions are opened only for the
+    initial claim/read and final persistence steps so no DB connection is held
+    while downloading audio, transcribing, or calling the LLM.
+    """
+    if session is None and session_factory is None:
+        raise ValueError("Either session or session_factory must be provided.")
+
+    try:
+        if session_factory is not None:
+            claim_session = session_factory()
+            try:
+                claimed = await _load_claim_and_snapshot(
+                    claim_session, attempt_id, job_try=job_try
                 )
-                computed[cid] = (s, raw, fb, model_name)
-            elif eval_type == "llm_star":
-                version = _resolve_star_framework_version(cfg)
-                kind = resolve_evaluator_kind(crit["method"], cfg) or "star"
-                default_star_fn = LLM_EVALUATORS.get((kind, version))
-                if default_star_fn is None:
-                    raise PermanentEvaluationError(
-                        "UNSUPPORTED_CRITERION_METHOD",
-                        f"Unsupported evaluation type: {eval_type} (v{version})",
-                    )
-                evaluator = (
-                    default_star_fn
-                    if star_evaluator is None
-                    or star_evaluator is evaluate_llm_star_criterion
-                    else star_evaluator
-                )
-                s, raw, fb, model_name = await evaluator(
-                    criterion_label=crit["label"],
-                    rubric_text=crit.get("rubric_text") or "",
-                    assessment_instructions=unit_cfg["assessment_instructions"],
-                    transcript=transcript_text,
-                    delivery_stats=delivery_stats,
-                    config_json=cfg,
-                )
-                computed[cid] = (s, raw, fb, model_name)
-            elif cid not in computed:
-                raise PermanentEvaluationError(
-                    "UNSUPPORTED_CRITERION_METHOD",
-                    f"Unsupported evaluation type: {eval_type}",
-                )
-
-        # 3. Persist results, score attempt, and unlock Unit N+1 only if lesson + assessment pass.
-        total_weighted = 0.0
-        for crit in criteria:
-            cid = int(crit["id"])
-            weight = float(crit["weight"])
-            score, raw, fb, ev_ver = computed[cid]
-            weighted = round((score * weight) / 100.0, 2)
-            total_weighted += weighted
-            session.add(
-                CommunicationCriterionResult(
-                    attempt_id=attempt.id,
-                    criterion_id=cid,
-                    criterion_key=crit["criterion_key"],
-                    weight_snapshot=weight,
-                    raw_value_json=raw,
-                    score=score,
-                    weighted_score=weighted,
-                    feedback=fb,
-                    evaluator_version=str(ev_ver or EVALUATOR_VERSION)[:MAX_EVALUATOR_VERSION_LEN],
-                )
-            )
-
-        final_score = round(total_weighted, 2)
-        passed = final_score >= float(unit_cfg["passing_percentage"])
-        now = datetime.datetime.now(datetime.timezone.utc)
-
-        attempt.final_score = final_score
-        attempt.passed = passed
-        attempt.status = "scored"
-        attempt.failure_code = None
-        attempt.completed_at = now
-
-        progress = (
-            await session.execute(
-                sa.select(CommunicationUnitProgress)
-                .where(
-                    CommunicationUnitProgress.student_id == attempt.student_id,
-                    CommunicationUnitProgress.unit_id == unit.id,
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if progress is None:
-            # Never auto-complete lesson if the student hasn't marked it complete.
-            progress = CommunicationUnitProgress(
-                student_id=attempt.student_id,
-                unit_id=unit.id,
-                status="in_progress",
-                lesson_completed=False,
-                unlocked_at=now,
-            )
-            session.add(progress)
-
-        if progress.best_score is None or final_score > progress.best_score:
-            progress.best_score = final_score
-        if passed:
-            progress.assessment_passed = True
-
-        if progress.assessment_passed and progress.lesson_completed:
-            progress.status = "completed"
-            if progress.completed_at is None:
-                progress.completed_at = now
-
-            await CommunicationCRUDRepository.ensure_next_unit_unlocked(
-                session,
-                student_id=attempt.student_id,
-                unit_position=unit.position,
-                now=now,
-            )
+            finally:
+                await claim_session.close()
         else:
-            progress.status = "in_progress"
+            assert session is not None
+            claimed = await _load_claim_and_snapshot(
+                session, attempt_id, job_try=job_try
+            )
 
-        await session.commit()
+        if claimed is None:
+            return
+
+        (
+            attempt,
+            student_id,
+            unit_id,
+            unit_position,
+            audio_object_key,
+            fallback_duration,
+            unit_cfg,
+            criteria,
+        ) = claimed
+
+        # Slow external I/O runs with no open DB transaction and under a strict time budget
+        # so the attempt can be marked 'failed' before arq hits its 300s job timeout.
+        try:
+            transcript_text, words, duration_sec, computed = await asyncio.wait_for(
+                _run_evaluation_io(
+                    audio_object_key=audio_object_key,
+                    fallback_duration=fallback_duration,
+                    unit_cfg=unit_cfg,
+                    criteria=criteria,
+                    audio_loader=audio_loader,
+                    transcriber=transcriber,
+                    llm_evaluator=llm_evaluator,
+                    star_evaluator=star_evaluator,
+                ),
+                timeout=pipeline_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise TransientEvaluationError(
+                "EVALUATION_TIMEOUT",
+                f"Evaluation timed out after {pipeline_timeout:.0f}s.",
+            ) from exc
+
+        # 3. Persist results in a short DB step.
+        if session_factory is not None:
+            save_session = session_factory()
+            try:
+                persisted_attempt = (
+                    await save_session.execute(
+                        sa.select(CommunicationAssessmentAttempt).where(
+                            CommunicationAssessmentAttempt.id == attempt_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if persisted_attempt is None:
+                    return
+                await _persist_evaluation_results(
+                    save_session,
+                    attempt=persisted_attempt,
+                    student_id=student_id,
+                    unit_id=unit_id,
+                    unit_position=unit_position,
+                    unit_cfg=unit_cfg,
+                    criteria=criteria,
+                    transcript_text=transcript_text,
+                    words=words,
+                    duration_sec=duration_sec,
+                    computed=computed,
+                )
+            finally:
+                await save_session.close()
+        else:
+            assert session is not None
+            await _persist_evaluation_results(
+                session,
+                attempt=attempt,
+                student_id=student_id,
+                unit_id=unit_id,
+                unit_position=unit_position,
+                unit_cfg=unit_cfg,
+                criteria=criteria,
+                transcript_text=transcript_text,
+                words=words,
+                duration_sec=duration_sec,
+                computed=computed,
+            )
     except PermanentEvaluationError as exc:
         logger.info("Permanent evaluation failure for attempt %s (%s): %s", attempt_id, exc.code, exc)
-        await session.rollback()
-        refreshed = (
-            await session.execute(
-                sa.select(CommunicationAssessmentAttempt).where(
-                    CommunicationAssessmentAttempt.id == attempt_id
-                )
-            )
-        ).scalar_one_or_none()
-        if refreshed is not None:
-            await _mark_attempt_failed(session, refreshed, failure_code=exc.code)
+        if session is not None and session_factory is None:
+            await session.rollback()
+        await _mark_attempt_failed_by_id(
+            session,
+            attempt_id,
+            failure_code=exc.code,
+            session_factory=session_factory,
+        )
     except Exception as exc:
         logger.exception(
             "Transient evaluation error for attempt %s (try %s/%s): %s",
@@ -799,16 +1013,14 @@ async def evaluate_attempt_pipeline(
             max_tries,
             exc,
         )
-        await session.rollback()
+        if session is not None and session_factory is None:
+            await session.rollback()
         if job_try < max_tries:
             raise
-        refreshed = (
-            await session.execute(
-                sa.select(CommunicationAssessmentAttempt).where(
-                    CommunicationAssessmentAttempt.id == attempt_id
-                )
-            )
-        ).scalar_one_or_none()
-        if refreshed is not None:
-            code = exc.code if isinstance(exc, TransientEvaluationError) else "EVALUATION_ERROR"
-            await _mark_attempt_failed(session, refreshed, failure_code=code)
+        code = exc.code if isinstance(exc, TransientEvaluationError) else "EVALUATION_ERROR"
+        await _mark_attempt_failed_by_id(
+            session,
+            attempt_id,
+            failure_code=code,
+            session_factory=session_factory,
+        )
