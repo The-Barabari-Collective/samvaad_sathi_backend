@@ -412,3 +412,106 @@ async def test_team_lead_can_manage_only_led_team_members(monkeypatch):
     with pytest.raises(HTTPException) as exc_admin:
         await set_bulk_ats_staff_role(admin_payload, current_user=lead, session=None)
     assert exc_admin.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_per_course_batch_scoping_allows_all_batches_in_other_selected_course(monkeypatch):
+    # Course "1" has NO specific batch selected -> all batches in Course "1" allowed.
+    # Course "2" has batch 20 selected -> only batch 20 allowed in Course "2".
+    staff = _make_user(
+        id=30,
+        role="recruiter",
+        bulk_ats_course_ids=["1", "2"],
+        bulk_ats_cohort_ids=[20],
+    )
+    batch_course1_with_cohort = _make_batch(id=101, course_id="1", cohort_id=11, created_by=999)
+    batch_course2_allowed = _make_batch(id=102, course_id="2", cohort_id=20, created_by=999)
+    batch_course2_blocked = _make_batch(id=103, course_id="2", cohort_id=21, created_by=999)
+
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_cohort_course_map",
+        AsyncMock(return_value={20: "2"}),
+    )
+
+    repo = SimpleNamespace(
+        session=SimpleNamespace(),
+        get_batch=AsyncMock(
+            side_effect=lambda bid: {
+                101: batch_course1_with_cohort,
+                102: batch_course2_allowed,
+                103: batch_course2_blocked,
+            }[bid]
+        ),
+        list_batches=AsyncMock(return_value=[batch_course1_with_cohort, batch_course2_allowed]),
+        decision_counts=AsyncMock(return_value={101: {"total": 0}, 102: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    assert await _get_authorized_batch(repo, batch_id=101, current_user=staff) is batch_course1_with_cohort
+    assert await _get_authorized_batch(repo, batch_id=102, current_user=staff) is batch_course2_allowed
+    with pytest.raises(HTTPException) as exc:
+        await _get_authorized_batch(repo, batch_id=103, current_user=staff)
+    assert exc.value.status_code == 403
+
+    listed = await list_batches(current_user=staff, session=repo.session)
+    assert [b["id"] for b in listed] == [101, 102]
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id=None,
+        cohort_id=None,
+        allowed_course_ids=["1", "2"],
+        allowed_cohort_ids=[20],
+        all_batches_course_ids=["1"],
+        limit=50,
+        offset=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_people_and_access_course_fallback_enforced_in_backend(monkeypatch):
+    from src.services import course_access
+
+    staff = _make_user(
+        id=31,
+        role="recruiter",
+        bulk_ats_course_ids=None,
+        bulk_ats_cohort_ids=None,
+    )
+    allowed_batch = _make_batch(id=201, course_id="7", cohort_id=70, created_by=999)
+    blocked_batch = _make_batch(id=202, course_id="8", cohort_id=80, created_by=999)
+
+    monkeypatch.setattr(
+        course_access,
+        "grants_for",
+        AsyncMock(return_value=[SimpleNamespace(course_ids={"7"}, colleges=None)]),
+    )
+    fake_session = SimpleNamespace(execute=AsyncMock())
+    repo = SimpleNamespace(
+        session=fake_session,
+        get_batch=AsyncMock(
+            side_effect=lambda bid: allowed_batch if bid == 201 else blocked_batch
+        ),
+        list_batches=AsyncMock(return_value=[allowed_batch]),
+        decision_counts=AsyncMock(return_value={201: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    assert await _get_authorized_batch(repo, batch_id=201, current_user=staff) is allowed_batch
+    with pytest.raises(HTTPException) as exc:
+        await _get_authorized_batch(repo, batch_id=202, current_user=staff)
+    assert exc.value.status_code == 403
+
+    listed = await list_batches(current_user=staff, session=fake_session)
+    assert [b["id"] for b in listed] == [201]
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id=None,
+        cohort_id=None,
+        allowed_course_ids=["7"],
+        allowed_cohort_ids=[],
+        limit=50,
+        offset=0,
+    )

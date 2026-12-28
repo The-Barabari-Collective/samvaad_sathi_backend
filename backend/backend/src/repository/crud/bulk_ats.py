@@ -37,6 +37,27 @@ def _feedback_request_is_active(state: dict) -> bool:
     )
 
 
+def build_bulk_ats_scope_filter(
+    allowed_course_ids: list[str] | None,
+    allowed_cohort_ids: list[int] | None,
+    all_batches_course_ids: list[str] | None = None,
+):
+    """Build a SQLAlchemy filter expression for BulkATSBatch matching per-course & batch scope."""
+    if allowed_cohort_ids:
+        clauses = [BulkATSBatch.cohort_id.in_(allowed_cohort_ids)]
+        if all_batches_course_ids:
+            clauses.append(BulkATSBatch.course_id.in_(all_batches_course_ids))
+        if allowed_course_ids:
+            clauses.append(
+                BulkATSBatch.cohort_id.is_(None)
+                & BulkATSBatch.course_id.in_(allowed_course_ids)
+            )
+        return or_(*clauses) if len(clauses) > 1 else clauses[0]
+    if allowed_course_ids:
+        return BulkATSBatch.course_id.in_(allowed_course_ids)
+    return None
+
+
 class BulkATSCRUDRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -152,6 +173,7 @@ class BulkATSCRUDRepository:
         cohort_id: int | None = None,
         allowed_course_ids: list[str] | None = None,
         allowed_cohort_ids: list[int] | None = None,
+        all_batches_course_ids: list[str] | None = None,
         deleted_only: bool = False,
         limit: int = 100,
         offset: int = 0,
@@ -173,21 +195,11 @@ class BulkATSCRUDRepository:
             query = query.where(BulkATSBatch.course_id == course_id)
         if cohort_id is not None:
             query = query.where(BulkATSBatch.cohort_id == cohort_id)
-        if allowed_cohort_ids:
-            if allowed_course_ids:
-                query = query.where(
-                    or_(
-                        BulkATSBatch.cohort_id.in_(allowed_cohort_ids),
-                        (
-                            BulkATSBatch.cohort_id.is_(None)
-                            & BulkATSBatch.course_id.in_(allowed_course_ids)
-                        ),
-                    )
-                )
-            else:
-                query = query.where(BulkATSBatch.cohort_id.in_(allowed_cohort_ids))
-        elif allowed_course_ids:
-            query = query.where(BulkATSBatch.course_id.in_(allowed_course_ids))
+        scope_filter = build_bulk_ats_scope_filter(
+            allowed_course_ids, allowed_cohort_ids, all_batches_course_ids
+        )
+        if scope_filter is not None:
+            query = query.where(scope_filter)
         if visible_to is not None:
             assigned = select(BulkATSCandidate.batch_id).where(
                 BulkATSCandidate.assigned_reviewer_id == visible_to

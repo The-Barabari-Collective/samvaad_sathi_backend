@@ -15,13 +15,19 @@ from src.api.dependencies.admin import (
     normalize_role,
 )
 from src.api.dependencies.session import get_async_session
-from src.api.routes.bulk_ats import _batch_matches_scope, _user_bulk_ats_scope
+from src.api.routes.bulk_ats import (
+    _batch_matches_scope,
+    _resolve_user_bulk_ats_scope,
+)
 from src.models.db.bulk_ats import BulkATSBatch, BulkATSCandidate, BulkATSHandoffMessage, BulkATSPitch
 from src.models.db.notification import Notification
 from src.models.db.team import Team
 from src.models.db.team_member import TeamMember
 from src.models.db.user import User
-from src.repository.crud.bulk_ats import BulkATSCRUDRepository
+from src.repository.crud.bulk_ats import (
+    BulkATSCRUDRepository,
+    build_bulk_ats_scope_filter,
+)
 from src.services.ai_resume.bulk.deepseek_feedback import generate_company_pitch_summary
 from src.services.email.bulk_ats_emails import build_company_pitch_email
 from src.services.email.sender import send_email
@@ -288,12 +294,12 @@ async def board(
     base = [c.merged_into_id.is_(None)]
     if run:
         base.append(c.batch_id == run)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
-    scope_filter = None
-    if allowed_cohort_ids:
-        scope_filter = BulkATSBatch.cohort_id.in_(allowed_cohort_ids)
-    elif allowed_course_ids:
-        scope_filter = sa.cast(BulkATSBatch.course_id, sa.String).in_(allowed_course_ids)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(user, session)
+    )
+    scope_filter = build_bulk_ats_scope_filter(
+        allowed_course_ids, allowed_cohort_ids, all_batches_courses
+    )
     if scope_filter is not None:
         base.append(
             c.batch_id.in_(sa.select(BulkATSBatch.id).where(scope_filter))
@@ -363,9 +369,14 @@ async def person(candidate_id: int, user=fastapi.Depends(get_current_bulk_ats_us
     if row is None or (not who.program and row.handoff_status in SCREENED):
         raise fastapi.HTTPException(404, "This person is not available.")
     batch = await session.get(BulkATSBatch, row.batch_id)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(user, session)
+    )
     if (allowed_course_ids or allowed_cohort_ids) and (
-        batch is None or not _batch_matches_scope(batch, allowed_course_ids, allowed_cohort_ids)
+        batch is None
+        or not _batch_matches_scope(
+            batch, allowed_course_ids, allowed_cohort_ids, all_batches_courses
+        )
     ):
         raise fastapi.HTTPException(403, "This candidate is outside your assigned course and batch scope.")
     messages = list((await session.execute(sa.select(BulkATSHandoffMessage).where(BulkATSHandoffMessage.candidate_id == candidate_id).order_by(BulkATSHandoffMessage.id.desc()))).scalars())
