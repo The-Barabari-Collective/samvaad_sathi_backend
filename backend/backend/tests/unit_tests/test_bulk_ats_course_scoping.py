@@ -515,3 +515,57 @@ async def test_people_and_access_course_fallback_enforced_in_backend(monkeypatch
         limit=50,
         offset=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_handoff_load_enforces_course_and_batch_scope(monkeypatch):
+    from src.api.routes import bulk_ats_handoff
+
+    staff = _make_user(
+        id=41,
+        role="recruiter",
+        bulk_ats_course_ids=["1"],
+        bulk_ats_cohort_ids=[10],
+    )
+    in_scope_batch = _make_batch(id=101, course_id="1", cohort_id=10)
+    out_of_scope_batch = _make_batch(id=102, course_id="2", cohort_id=20)
+    c1 = SimpleNamespace(id=1001, batch_id=101)
+    c2 = SimpleNamespace(id=1002, batch_id=102)
+
+    class _ScalarsResult:
+        def __init__(self, items):
+            self._items = items
+
+        def scalars(self):
+            return self._items
+
+    monkeypatch.setattr(
+        bulk_ats_handoff,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=(["1"], [10], set())),
+    )
+
+    # Out-of-scope candidate -> 403
+    fake_session_blocked = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([c2]),
+                _ScalarsResult([out_of_scope_batch]),
+            ]
+        )
+    )
+    with pytest.raises(HTTPException) as exc:
+        await bulk_ats_handoff.load(fake_session_blocked, [1002], staff)
+    assert exc.value.status_code == 403
+
+    # In-scope candidate -> succeeds
+    fake_session_ok = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([c1]),
+                _ScalarsResult([in_scope_batch]),
+            ]
+        )
+    )
+    loaded = await bulk_ats_handoff.load(fake_session_ok, [1001], staff)
+    assert loaded == [c1]

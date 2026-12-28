@@ -29,7 +29,7 @@ from src.services.result_release import withheld
 
 router = fastapi.APIRouter(prefix="/v2/placement", tags=["placement-score-cards"])
 
-_EXTRA_PLACEMENT_ROLES = {"placement com", "placement_com", "team lead", "lead", "team_lead"}
+_EXTRA_PLACEMENT_ROLES = {"placement com", "placement_com"}
 
 
 async def _require_placement_reader(user, session) -> None:
@@ -179,6 +179,8 @@ async def list_placement_score_cards(
     sort: Literal["highest", "latest", "name"] = fastapi.Query(default="highest"),
     page: int = fastapi.Query(default=1, ge=1),
     page_size: int = fastapi.Query(default=25, ge=1, le=100),
+    student_id: int | None = fastapi.Query(default=None, ge=1),
+    include_reports: bool = fastapi.Query(default=False),
     user=fastapi.Depends(get_current_admin_user),
     session=fastapi.Depends(get_async_session),
 ):
@@ -220,17 +222,21 @@ async def list_placement_score_cards(
             students_by_id[u.id] = entry
         return entry
 
+    ai_where = [
+        Interview.interview_mode == "assessment",
+        Interview.status == "completed",
+        student_only(),
+    ]
+    if student_id is not None:
+        ai_where.append(User.id == student_id)
+
     ai_rows = (
         await session.execute(
             sa.select(Interview, User, SummaryReport.report_json, JobProfile.job_name)
             .join(User, User.id == Interview.user_id)
             .join(SummaryReport, SummaryReport.interview_id == Interview.id)
             .outerjoin(JobProfile, JobProfile.id == Interview.job_profile_id)
-            .where(
-                Interview.interview_mode == "assessment",
-                Interview.status == "completed",
-                student_only(),
-            )
+            .where(*ai_where)
             .order_by(Interview.completed_at.desc().nullslast(), Interview.id.desc())
         )
     ).all()
@@ -252,7 +258,7 @@ async def list_placement_score_cards(
             "level": interview.difficulty,
             "roleName": job_name or interview.track,
             "completedAt": _iso(completed),
-            "studentReport": _extract_student_report(report_json),
+            "studentReport": _extract_student_report(report_json) if include_reports else None,
         }
         entry["assessments"].append(assessment_item)
         if entry["latestAssessment"] is None:
@@ -266,15 +272,19 @@ async def list_placement_score_cards(
         if completed and (entry["latestAt"] is None or completed > entry["latestAt"]):
             entry["latestAt"] = completed
 
+    human_where = [
+        HumanInterview.result_released_at.is_not(None),
+        student_only(),
+    ]
+    if student_id is not None:
+        human_where.append(User.id == student_id)
+
     human_rows = (
         await session.execute(
             sa.select(HumanInterview, User, HumanScorecard)
             .join(User, User.id == HumanInterview.student_id)
             .outerjoin(HumanScorecard, HumanScorecard.appointment_id == HumanInterview.id)
-            .where(
-                HumanInterview.result_released_at.is_not(None),
-                student_only(),
-            )
+            .where(*human_where)
             .order_by(HumanInterview.result_released_at.desc(), HumanInterview.id.desc())
         )
     ).all()
@@ -303,11 +313,15 @@ async def list_placement_score_cards(
         if completed and (entry["latestAt"] is None or completed > entry["latestAt"]):
             entry["latestAt"] = completed
 
+    resume_where = [student_only()]
+    if student_id is not None:
+        resume_where.append(User.id == student_id)
+
     resume_rows = (
         await session.execute(
             sa.select(AIResumeAnalysis, User)
             .join(User, User.id == AIResumeAnalysis.user_id)
-            .where(student_only())
+            .where(*resume_where)
             .order_by(AIResumeAnalysis.id.desc())
         )
     ).all()
@@ -402,7 +416,11 @@ async def list_placement_score_cards(
         "withHuman": sum(1 for i in all_items if i["latestHuman"] is not None),
         "withResume": sum(1 for i in all_items if i["latestResume"] is not None),
         "highPerformers": sum(
-            1 for i in all_items if i["samvaadScore"] is not None and i["samvaadScore"] >= 75
+            1
+            for i in all_items
+            if i["samvaadScoreComplete"]
+            and i["samvaadScore"] is not None
+            and i["samvaadScore"] >= 75
         ),
     }
 
@@ -444,7 +462,14 @@ async def list_placement_score_cards(
         min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
         filtered.sort(key=lambda i: i["latestAt"] or min_dt, reverse=True)
     else:
-        filtered.sort(key=lambda i: (i["bestScore"] is not None, i["bestScore"] or -1), reverse=True)
+        filtered.sort(
+            key=lambda i: (
+                i["samvaadScoreComplete"],
+                i["bestScore"] is not None,
+                i["bestScore"] or -1,
+            ),
+            reverse=True,
+        )
 
     total = len(filtered)
     start = (page - 1) * page_size

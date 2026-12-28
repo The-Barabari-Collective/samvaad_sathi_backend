@@ -28,6 +28,7 @@ SLOW_JOBS = frozenset(
         "generate_summary_report_task",
         "generate_questions_task",
         "submit_resume_score_task",
+        "submit_interview_score_task",
         "submit_batch_choice_task",
         "process_bulk_ats_candidate_task",
         "generate_bulk_ats_feedback_task",

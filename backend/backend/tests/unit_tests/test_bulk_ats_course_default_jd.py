@@ -574,3 +574,130 @@ async def test_super_admin_custom_jd_is_not_overwritten_on_create_batch(monkeypa
     )
     assert res["id"] == 501
     assert captured["role_description"] == custom_jd.strip()
+
+
+@pytest.mark.asyncio
+async def test_deleted_batch_blocked_in_authorized_helpers_and_handoff_load(monkeypatch):
+    from src.api.routes import bulk_ats_handoff
+
+    admin = _make_user(id=1, role="admin")
+    deleted_batch = SimpleNamespace(
+        id=99,
+        course_id="1",
+        cohort_id=None,
+        created_by=1,
+        deleted_at=datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc),
+    )
+    deleted_candidate = SimpleNamespace(id=501, batch_id=99, batch=deleted_batch)
+    repo = SimpleNamespace(
+        get_batch=AsyncMock(return_value=deleted_batch),
+        get_candidate=AsyncMock(return_value=deleted_candidate),
+    )
+
+    with pytest.raises(HTTPException) as exc1:
+        await bulk_ats_routes._get_authorized_batch(
+            repo, batch_id=99, current_user=admin
+        )
+    assert exc1.value.status_code == 404
+
+    # Restore / hard-delete path with allow_deleted=True still works
+    assert (
+        await bulk_ats_routes._get_authorized_batch(
+            repo, batch_id=99, current_user=admin, allow_deleted=True
+        )
+        is deleted_batch
+    )
+
+    with pytest.raises(HTTPException) as exc2:
+        await bulk_ats_routes._get_authorized_candidate(
+            repo, candidate_id=501, current_user=admin
+        )
+    assert exc2.value.status_code == 404
+
+    class _ScalarsResult:
+        def __init__(self, items):
+            self._items = items
+
+        def scalars(self):
+            return self._items
+
+    monkeypatch.setattr(
+        bulk_ats_handoff,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=([], [], set())),
+    )
+    fake_session = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([SimpleNamespace(id=501, batch_id=99)]),
+                _ScalarsResult([deleted_batch]),
+            ]
+        )
+    )
+    with pytest.raises(HTTPException) as exc3:
+        await bulk_ats_handoff.load(fake_session, [501], admin)
+    assert exc3.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_resolve_course_jd_request_rejects_non_pending_and_out_of_scope(monkeypatch):
+    lead = _make_user(
+        id=20,
+        role="recruiter",
+        bulk_ats_course_ids=["1"],
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "_require_team_lead_for_jd", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=(["1"], [], set())),
+    )
+
+    already_resolved = SimpleNamespace(
+        id=11,
+        course_id="1",
+        status="approved",
+        requested_by=5,
+    )
+    repo_resolved = SimpleNamespace(
+        get_course_jd_request=AsyncMock(return_value=already_resolved),
+        resolve_course_jd_request=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo_resolved
+    )
+
+    with pytest.raises(HTTPException) as exc1:
+        await bulk_ats_routes.resolve_course_jd_change_request(
+            request_id=11,
+            payload=bulk_ats_routes.ResolveCourseJDChangeRequestBody(status="rejected"),
+            current_user=lead,
+            session=SimpleNamespace(),
+        )
+    assert exc1.value.status_code == 409
+    repo_resolved.resolve_course_jd_request.assert_not_awaited()
+
+    other_course_pending = SimpleNamespace(
+        id=12,
+        course_id="2",
+        status="pending",
+        requested_by=5,
+    )
+    repo_other = SimpleNamespace(
+        get_course_jd_request=AsyncMock(return_value=other_course_pending),
+        resolve_course_jd_request=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo_other
+    )
+    with pytest.raises(HTTPException) as exc2:
+        await bulk_ats_routes.resolve_course_jd_change_request(
+            request_id=12,
+            payload=bulk_ats_routes.ResolveCourseJDChangeRequestBody(status="approved"),
+            current_user=lead,
+            session=SimpleNamespace(),
+        )
+    assert exc2.value.status_code == 403
+    repo_other.resolve_course_jd_request.assert_not_awaited()

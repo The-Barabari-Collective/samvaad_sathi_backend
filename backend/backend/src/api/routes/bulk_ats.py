@@ -703,6 +703,7 @@ async def _get_authorized_batch(
     *,
     batch_id: int,
     current_user: User,
+    allow_deleted: bool = False,
 ):
     batch = await repo.get_batch(batch_id)
     if batch is None:
@@ -718,6 +719,11 @@ async def _get_authorized_batch(
             )
         # Do not reveal that another recruiter's batch exists.
         raise HTTPException(status_code=404, detail="Batch not found")
+    if not allow_deleted and getattr(batch, "deleted_at", None) is not None:
+        raise HTTPException(
+            status_code=404,
+            detail="This screening run is in Deleted screenings. Restore it to open.",
+        )
     return batch
 
 
@@ -740,6 +746,11 @@ async def _get_authorized_candidate(
                 detail="This screening run is outside your assigned course or batch scope.",
             )
         raise HTTPException(status_code=404, detail="Candidate not found")
+    if getattr(candidate.batch, "deleted_at", None) is not None:
+        raise HTTPException(
+            status_code=404,
+            detail="This screening run is in Deleted screenings. Restore it to open.",
+        )
     return candidate
 
 
@@ -1181,7 +1192,7 @@ async def list_deleted_batches(
         logger.exception("Failed to list deleted batches")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to load deleted screenings: {exc}",
+            detail="Failed to load deleted screenings. Please try again.",
         ) from exc
     items = []
     for b, (c_name, co_name) in zip(batches, resolved_names):
@@ -1282,7 +1293,7 @@ async def delete_batch(
     await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
     batch = await _get_authorized_batch(
-        repo, batch_id=batch_id, current_user=current_user
+        repo, batch_id=batch_id, current_user=current_user, allow_deleted=True
     )
     if not hard:
         if getattr(batch, "deleted_at", None) is not None:
@@ -1303,7 +1314,7 @@ async def delete_batch(
             logger.exception("Failed to soft-delete batch %s", batch_id)
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to move screening run to Deleted screenings: {exc}",
+                detail="Failed to move screening run to Deleted screenings. Please try again.",
             ) from exc
         return
     candidates = await repo.list_candidates(
@@ -1335,7 +1346,7 @@ async def restore_batch(
     await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
     batch = await _get_authorized_batch(
-        repo, batch_id=batch_id, current_user=current_user
+        repo, batch_id=batch_id, current_user=current_user, allow_deleted=True
     )
     if getattr(batch, "deleted_at", None) is None:
         raise HTTPException(
@@ -1355,7 +1366,7 @@ async def restore_batch(
         logger.exception("Failed to restore batch %s", batch_id)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to restore screening run: {exc}",
+            detail="Failed to restore screening run. Please try again.",
         ) from exc
     return {"restored": True, "batchId": restored.id}
 
@@ -3069,9 +3080,15 @@ async def _get_course_member_recipient_ids(
     ids: set[int] = set()
     norm_course = str(course_id)
 
-    user_res = await session.execute(
-        sa.select(User.id, User.bulk_ats_course_ids, User.role)
+    user_stmt = sa.select(User.id, User.bulk_ats_course_ids, User.role).where(
+        sa.or_(
+            User.bulk_ats_course_ids.is_not(None),
+            User.role.in_(["program_staff", "placement_staff", "recruiter"]),
+        )
     )
+    if exclude_user_id is not None:
+        user_stmt = user_stmt.where(User.id != exclude_user_id)
+    user_res = await session.execute(user_stmt)
     user_rows = user_res.all() if hasattr(user_res, "all") else []
     if isinstance(user_rows, (list, tuple)):
         for uid, course_ids, role in user_rows:
@@ -3084,12 +3101,14 @@ async def _get_course_member_recipient_ids(
             elif role in {"program_staff", "placement_staff", "recruiter"} and not course_ids:
                 ids.add(int(uid))
 
-    tm_res = await session.execute(
-        sa.select(TeamMember.user_id, TeamMember.course_ids).where(
-            TeamMember.status == "active",
-            TeamMember.user_id.is_not(None),
-        )
+    tm_stmt = sa.select(TeamMember.user_id, TeamMember.course_ids).where(
+        TeamMember.status == "active",
+        TeamMember.user_id.is_not(None),
+        TeamMember.course_ids.is_not(None),
     )
+    if exclude_user_id is not None:
+        tm_stmt = tm_stmt.where(TeamMember.user_id != exclude_user_id)
+    tm_res = await session.execute(tm_stmt)
     tm_rows = tm_res.all() if hasattr(tm_res, "all") else []
     if isinstance(tm_rows, (list, tuple)):
         for uid, course_ids in tm_rows:
@@ -3303,6 +3322,24 @@ async def resolve_course_jd_change_request(
     record = await repo.get_course_jd_request(request_id=request_id)
     if record is None:
         raise HTTPException(status_code=404, detail="JD change request not found")
+    if getattr(record, "status", None) != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This JD change request has already been resolved.",
+        )
+    if not is_admin_user(current_user):
+        allowed_course_ids, _, _ = await _resolve_user_bulk_ats_scope(
+            current_user, session
+        )
+        if (
+            allowed_course_ids
+            and _normalize_course_id(getattr(record, "course_id", None))
+            not in allowed_course_ids
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Selected course is outside your assigned course scope.",
+            )
     updated = await repo.resolve_course_jd_request(
         record=record,
         status=payload.status,
