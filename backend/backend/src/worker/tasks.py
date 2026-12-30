@@ -1356,7 +1356,6 @@ async def evaluate_communication_attempt_task(ctx: dict, *, attempt_id: int) -> 
     job_try = int((ctx or {}).get("job_try", 1))
     try:
         await evaluate_attempt_pipeline(
-            None,
             attempt_id,
             session_factory=get_session,
             job_try=job_try,

@@ -577,7 +577,6 @@ async def _load_claim_and_snapshot(
     *,
     job_try: int,
 ) -> tuple[
-    CommunicationAssessmentAttempt,
     int,
     int,
     int,
@@ -625,7 +624,6 @@ async def _load_claim_and_snapshot(
     # Release the read transaction/connection before slow audio, STT, and LLM I/O.
     await session.commit()
     return (
-        attempt,
         student_id,
         unit_id,
         unit_position,
@@ -730,38 +728,24 @@ async def _persist_evaluation_results(
 
 
 async def _mark_attempt_failed_by_id(
-    session: AsyncSession | None,
+    session_factory: Callable[[], AsyncSession],
     attempt_id: int,
     *,
     failure_code: str,
-    session_factory: Callable[[], AsyncSession] | None = None,
 ) -> None:
-    if session_factory is not None:
-        err_session = session_factory()
-        try:
-            refreshed = (
-                await err_session.execute(
-                    sa.select(CommunicationAssessmentAttempt).where(
-                        CommunicationAssessmentAttempt.id == attempt_id
-                    )
+    err_session = session_factory()
+    try:
+        refreshed = (
+            await err_session.execute(
+                sa.select(CommunicationAssessmentAttempt).where(
+                    CommunicationAssessmentAttempt.id == attempt_id
                 )
-            ).scalar_one_or_none()
-            if refreshed is not None:
-                await _mark_attempt_failed(err_session, refreshed, failure_code=failure_code)
-        finally:
-            await err_session.close()
-        return
-
-    assert session is not None
-    refreshed = (
-        await session.execute(
-            sa.select(CommunicationAssessmentAttempt).where(
-                CommunicationAssessmentAttempt.id == attempt_id
             )
-        )
-    ).scalar_one_or_none()
-    if refreshed is not None:
-        await _mark_attempt_failed(session, refreshed, failure_code=failure_code)
+        ).scalar_one_or_none()
+        if refreshed is not None:
+            await _mark_attempt_failed(err_session, refreshed, failure_code=failure_code)
+    finally:
+        await err_session.close()
 
 
 async def _run_evaluation_io(
@@ -880,10 +864,9 @@ async def _run_evaluation_io(
 
 
 async def evaluate_attempt_pipeline(
-    session: AsyncSession | None,
     attempt_id: int,
     *,
-    session_factory: Callable[[], AsyncSession] | None = None,
+    session_factory: Callable[[], AsyncSession],
     job_try: int = 1,
     max_tries: int = 2,
     pipeline_timeout: float = EVALUATION_PIPELINE_TIMEOUT_SECONDS,
@@ -894,33 +877,23 @@ async def evaluate_attempt_pipeline(
 ) -> None:
     """Claim attempt atomically, transcribe, score, and unlock Unit N+1 on pass.
 
-    When ``session_factory`` is provided, DB sessions are opened only for the
-    initial claim/read and final persistence steps so no DB connection is held
-    while downloading audio, transcribing, or calling the LLM.
+    Opens short-lived DB sessions via ``session_factory`` for the initial claim
+    and final persistence steps so no DB connection is held while downloading
+    audio, transcribing, or calling the LLM.
     """
-    if session is None and session_factory is None:
-        raise ValueError("Either session or session_factory must be provided.")
-
     try:
-        if session_factory is not None:
-            claim_session = session_factory()
-            try:
-                claimed = await _load_claim_and_snapshot(
-                    claim_session, attempt_id, job_try=job_try
-                )
-            finally:
-                await claim_session.close()
-        else:
-            assert session is not None
+        claim_session = session_factory()
+        try:
             claimed = await _load_claim_and_snapshot(
-                session, attempt_id, job_try=job_try
+                claim_session, attempt_id, job_try=job_try
             )
+        finally:
+            await claim_session.close()
 
         if claimed is None:
             return
 
         (
-            attempt,
             student_id,
             unit_id,
             unit_position,
@@ -953,38 +926,20 @@ async def evaluate_attempt_pipeline(
             ) from exc
 
         # 3. Persist results in a short DB step.
-        if session_factory is not None:
-            save_session = session_factory()
-            try:
-                persisted_attempt = (
-                    await save_session.execute(
-                        sa.select(CommunicationAssessmentAttempt).where(
-                            CommunicationAssessmentAttempt.id == attempt_id
-                        )
+        save_session = session_factory()
+        try:
+            persisted_attempt = (
+                await save_session.execute(
+                    sa.select(CommunicationAssessmentAttempt).where(
+                        CommunicationAssessmentAttempt.id == attempt_id
                     )
-                ).scalar_one_or_none()
-                if persisted_attempt is None:
-                    return
-                await _persist_evaluation_results(
-                    save_session,
-                    attempt=persisted_attempt,
-                    student_id=student_id,
-                    unit_id=unit_id,
-                    unit_position=unit_position,
-                    unit_cfg=unit_cfg,
-                    criteria=criteria,
-                    transcript_text=transcript_text,
-                    words=words,
-                    duration_sec=duration_sec,
-                    computed=computed,
                 )
-            finally:
-                await save_session.close()
-        else:
-            assert session is not None
+            ).scalar_one_or_none()
+            if persisted_attempt is None:
+                return
             await _persist_evaluation_results(
-                session,
-                attempt=attempt,
+                save_session,
+                attempt=persisted_attempt,
                 student_id=student_id,
                 unit_id=unit_id,
                 unit_position=unit_position,
@@ -995,15 +950,14 @@ async def evaluate_attempt_pipeline(
                 duration_sec=duration_sec,
                 computed=computed,
             )
+        finally:
+            await save_session.close()
     except PermanentEvaluationError as exc:
         logger.info("Permanent evaluation failure for attempt %s (%s): %s", attempt_id, exc.code, exc)
-        if session is not None and session_factory is None:
-            await session.rollback()
         await _mark_attempt_failed_by_id(
-            session,
+            session_factory,
             attempt_id,
             failure_code=exc.code,
-            session_factory=session_factory,
         )
     except Exception as exc:
         logger.exception(
@@ -1013,14 +967,11 @@ async def evaluate_attempt_pipeline(
             max_tries,
             exc,
         )
-        if session is not None and session_factory is None:
-            await session.rollback()
         if job_try < max_tries:
             raise
         code = exc.code if isinstance(exc, TransientEvaluationError) else "EVALUATION_ERROR"
         await _mark_attempt_failed_by_id(
-            session,
+            session_factory,
             attempt_id,
             failure_code=code,
-            session_factory=session_factory,
         )

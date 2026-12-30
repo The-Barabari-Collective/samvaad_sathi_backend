@@ -40,6 +40,43 @@ def _build_student_client():
     return TestClient(app)
 
 
+def _make_pipeline_session_factory(session_mappings: list[dict[int, object]]):
+    """Build a short-lived session_factory returning pre-scripted fake sessions."""
+    sessions: list[object] = []
+
+    class _FakeSession:
+        def __init__(self, mapping: dict[int, object]):
+            self.mapping = mapping
+            self.added: list[object] = []
+            self.calls = 0
+            self.closed = False
+
+        def add(self, obj):
+            self.added.append(obj)
+
+        async def execute(self, _stmt):
+            self.calls += 1
+            val = self.mapping.get(self.calls)
+            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+        async def close(self):
+            self.closed = True
+
+    def _factory():
+        mapping = session_mappings[len(sessions)] if len(sessions) < len(session_mappings) else {}
+        sess = _FakeSession(mapping)
+        sessions.append(sess)
+        return sess  # type: ignore[return-value]
+
+    return _factory, sessions
+
+
 def test_student_communication_routes_mounted():
     paths = {route.path for route in api_router.routes}
     assert "/v2/communication/units" in paths
@@ -207,14 +244,10 @@ def test_submit_returns_503_on_redis_outage_and_reenqueues_on_retry(monkeypatch)
 
 
 def test_evaluate_pipeline_skips_when_already_claimed():
-    class _UnclaimedSession:
-        async def execute(self, _stmt):
-            return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-        async def rollback(self):
-            return None
-
-    asyncio.run(evaluate_attempt_pipeline(_UnclaimedSession(), 99))  # type: ignore[arg-type]
+    factory, sessions = _make_pipeline_session_factory([{}])
+    asyncio.run(evaluate_attempt_pipeline(99, session_factory=factory))
+    assert len(sessions) == 1
+    assert sessions[0].closed is True  # type: ignore[attr-defined]
 
 
 def test_evaluate_pipeline_retries_on_stt_error_then_marks_transcription_error():
@@ -242,27 +275,13 @@ def test_evaluate_pipeline_retries_on_stt_error_then_marks_transcription_error()
         id=1, position=1, slug="who-am-i", title="Who Am I?", passing_percentage=60.0, assessment_instructions="Intro"
     )
 
-    class _FakeSession:
-        def __init__(self):
-            self.calls = 0
-
-        async def execute(self, _stmt):
-            self.calls += 1
-            if self.calls in {1, 4}:  # claim attempt
-                return SimpleNamespace(scalar_one_or_none=lambda: attempt.id)
-            if self.calls in {2, 5, 7}:  # load attempt / refresh
-                return SimpleNamespace(scalar_one_or_none=lambda: attempt)
-            if self.calls in {3, 6}:  # load unit
-                return SimpleNamespace(scalar_one_or_none=lambda: unit)
-            return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
-    session = _FakeSession()
+    factory, _sessions = _make_pipeline_session_factory(
+        [
+            {1: attempt.id, 2: attempt, 3: unit},  # try 1 claim
+            {1: attempt.id, 2: attempt, 3: unit},  # try 2 claim
+            {1: attempt},                          # try 2 mark failed
+        ]
+    )
 
     async def _fake_audio(_key):
         return b"audio"
@@ -273,8 +292,8 @@ def test_evaluate_pipeline_retries_on_stt_error_then_marks_transcription_error()
     with pytest.raises(TransientEvaluationError):
         asyncio.run(
             evaluate_attempt_pipeline(
-                session,  # type: ignore[arg-type]
                 10,
+                session_factory=factory,
                 job_try=1,
                 max_tries=2,
                 audio_loader=_fake_audio,
@@ -284,8 +303,8 @@ def test_evaluate_pipeline_retries_on_stt_error_then_marks_transcription_error()
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            session,  # type: ignore[arg-type]
             10,
+            session_factory=factory,
             job_try=2,
             max_tries=2,
             audio_loader=_fake_audio,
@@ -332,32 +351,12 @@ def test_evaluate_pipeline_enforces_authoritative_duration_and_lesson_completion
         id=100, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=False
     )
 
-    class _FakeSession:
-        def __init__(self):
-            self.added = []
-            self.calls = 0
-
-        def add(self, obj):
-            self.added.append(obj)
-
-        async def execute(self, _stmt):
-            self.calls += 1
-            mapping = {
-                1: attempt.id,  # atomic claim
-                2: attempt,
-                3: unit1,
-                4: prog1,
-            }
-            val = mapping.get(self.calls)
-            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
-    session = _FakeSession()
+    factory, sessions = _make_pipeline_session_factory(
+        [
+            {1: attempt.id, 2: attempt, 3: unit1},
+            {1: attempt, 2: prog1},
+        ]
+    )
 
     async def _fake_audio(_key):
         return b"audio"
@@ -372,8 +371,8 @@ def test_evaluate_pipeline_enforces_authoritative_duration_and_lesson_completion
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            session,  # type: ignore[arg-type]
             11,
+            session_factory=factory,
             audio_loader=_fake_audio,
             transcriber=_fake_stt,
             llm_evaluator=_fake_llm,
@@ -385,9 +384,10 @@ def test_evaluate_pipeline_enforces_authoritative_duration_and_lesson_completion
     assert attempt.passed is True  # used snapshotted 60.0, not live 99.0
     assert prog1.assessment_passed is True
     assert prog1.status == "in_progress"  # NOT completed because lesson_completed is False
-    crit_results = [x for x in session.added if isinstance(x, CommunicationCriterionResult)]
+    added = sessions[1].added  # type: ignore[attr-defined]
+    crit_results = [x for x in added if isinstance(x, CommunicationCriterionResult)]
     assert len(crit_results) == 5
-    unlocked_u2 = [x for x in session.added if isinstance(x, CommunicationUnitProgress) and x.unit_id == 2]
+    unlocked_u2 = [x for x in added if isinstance(x, CommunicationUnitProgress) and x.unit_id == 2]
     assert len(unlocked_u2) == 0
 
 
@@ -522,27 +522,12 @@ def test_evaluate_pipeline_with_llm_star_criterion_and_response_mapping():
         id=101, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=True
     )
 
-    class _FakeSession:
-        def __init__(self):
-            self.added = []
-            self.calls = 0
-
-        def add(self, obj):
-            self.added.append(obj)
-
-        async def execute(self, _stmt):
-            self.calls += 1
-            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: prog1, 5: None}
-            val = mapping.get(self.calls)
-            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
-    session = _FakeSession()
+    factory, sessions = _make_pipeline_session_factory(
+        [
+            {1: attempt.id, 2: attempt, 3: unit1},
+            {1: attempt, 2: prog1},
+        ]
+    )
     words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
 
     async def _fake_audio(_key):
@@ -562,8 +547,8 @@ def test_evaluate_pipeline_with_llm_star_criterion_and_response_mapping():
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            session,  # type: ignore[arg-type]
             21,
+            session_factory=factory,
             audio_loader=_fake_audio,
             transcriber=_fake_stt,
             star_evaluator=_fake_star,
@@ -573,7 +558,7 @@ def test_evaluate_pipeline_with_llm_star_criterion_and_response_mapping():
     assert attempt.status == "scored"
     assert attempt.final_score == 85.0
     assert attempt.passed is True
-    crit_results = [x for x in session.added if isinstance(x, CommunicationCriterionResult)]
+    crit_results = [x for x in sessions[1].added if isinstance(x, CommunicationCriterionResult)]  # type: ignore[attr-defined]
     assert len(crit_results) == 1
 
     resp = student_comm_module._build_attempt_response(attempt, crit_results, False)
@@ -663,23 +648,12 @@ def test_evaluate_pipeline_fails_permanently_on_invalid_snapshot_config(
         id=1, position=1, slug="star-unit", title="STAR Unit", passing_percentage=60.0, assessment_instructions="Share a story."
     )
 
-    class _FakeSession:
-        def __init__(self):
-            self.calls = 0
-
-        async def execute(self, _stmt):
-            self.calls += 1
-            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: attempt}
-            val = mapping.get(self.calls)
-            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
-    session = _FakeSession()
+    factory, _sessions = _make_pipeline_session_factory(
+        [
+            {1: attempt.id, 2: attempt, 3: unit1},
+            {1: attempt},
+        ]
+    )
     audio_called = False
     stt_called = False
 
@@ -695,8 +669,8 @@ def test_evaluate_pipeline_fails_permanently_on_invalid_snapshot_config(
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            session,  # type: ignore[arg-type]
             31,
+            session_factory=factory,
             audio_loader=_fake_audio,
             transcriber=_fake_stt,
         )
@@ -1094,26 +1068,12 @@ def test_evaluate_llm_criterion_verifies_quotes_and_star_none_fallback(monkeypat
     unit1 = CommunicationUnit(id=1, position=1, slug="u1", title="U1", passing_percentage=60.0)
     prog1 = CommunicationUnitProgress(id=1, student_id=55, unit_id=1, status="assessment_processing", lesson_completed=True)
 
-    class _FakeSession:
-        def __init__(self):
-            self.added = []
-            self.calls = 0
-
-        def add(self, obj):
-            self.added.append(obj)
-
-        async def execute(self, _stmt):
-            self.calls += 1
-            mapping = {1: attempt.id, 2: attempt, 3: unit1, 4: prog1, 5: None}
-            val = mapping.get(self.calls)
-            return SimpleNamespace(scalar_one_or_none=lambda v=val: v)
-
-        async def commit(self):
-            return None
-
-        async def rollback(self):
-            return None
-
+    factory, sessions = _make_pipeline_session_factory(
+        [
+            {1: attempt.id, 2: attempt, 3: unit1},
+            {1: attempt, 2: prog1},
+        ]
+    )
     fake_star_out = SimpleNamespace(
         situation=SimpleNamespace(score=80.0, feedback="Good situation.", evidence_quotes=[]),
         task=SimpleNamespace(score=80.0, feedback="Good task.", evidence_quotes=[]),
@@ -1132,19 +1092,18 @@ def test_evaluate_llm_criterion_verifies_quotes_and_star_none_fallback(monkeypat
         evaluator_module.evaluate_llm_star_criterion,
     )
 
-    session = _FakeSession()
     words = [{"word": f"w{i}", "start": i * 0.45, "end": i * 0.45 + 0.35} for i in range(60)]
     asyncio.run(
         evaluate_attempt_pipeline(
-            session,  # type: ignore[arg-type]
             95,
+            session_factory=factory,
             audio_loader=AsyncMock(return_value=b"audio"),
             transcriber=AsyncMock(return_value=({"text": "My story " * 15, "words": words, "duration": 30.0}, None, 10, "whisper-1")),
             star_evaluator=None,
         )
     )
     assert attempt.status == "scored"
-    crit_results = [x for x in session.added if isinstance(x, CommunicationCriterionResult)]
+    crit_results = [x for x in sessions[1].added if isinstance(x, CommunicationCriterionResult)]  # type: ignore[attr-defined]
     assert len(crit_results) == 1
     assert crit_results[0].evaluator_version == long_model_id[:32]
 
@@ -1519,7 +1478,6 @@ def test_evaluate_pipeline_releases_db_session_before_slow_io():
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            None,
             77,
             session_factory=_factory,
             audio_loader=_fake_audio,
@@ -1758,7 +1716,6 @@ def test_evaluate_pipeline_marks_attempt_failed_on_timeout_budget():
     with pytest.raises(TransientEvaluationError) as exc_info:
         asyncio.run(
             evaluate_attempt_pipeline(
-                None,
                 88,
                 session_factory=_factory,
                 job_try=1,
@@ -1773,7 +1730,6 @@ def test_evaluate_pipeline_marks_attempt_failed_on_timeout_budget():
 
     asyncio.run(
         evaluate_attempt_pipeline(
-            None,
             88,
             session_factory=_factory,
             job_try=2,

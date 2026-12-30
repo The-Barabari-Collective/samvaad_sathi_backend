@@ -30,34 +30,54 @@ aws s3api get-bucket-cors --bucket "$AWS_S3_BUCKET_NAME"
 
 ### 2. Required CORS configuration (`s3-communication-cors.json`)
 
-Ensure the bucket's CORS rules include `POST`, `PUT`, and `HEAD`, allow `Content-Type`, expose `ETag`, and list the active student frontend origins for that environment. The active student origins are:
+Ensure the bucket's CORS rules include `POST`, `PUT`, and `HEAD`, allow `Content-Type`, expose `ETag`, and list all active student frontend origins for that environment (matching the student origins in `backend/src/config/settings/base.py`). Confirm which domains students actively use in each environment and include all of them:
 
-- Production: `https://samvaad-saathi.barabaricollective.org`
-- Staging: `https://staging.d1ylkz4mxcclag.amplifyapp.com`
+- Production:
+  - `https://samvaad-sathi.barabaricollective.org` (default student app domain)
+  - `https://www.samvaad-sathi.barabaricollective.org`
+  - `https://samvaad-saathi.barabaricollective.org`
+  - `https://main.d36hlrn367i0rr.amplifyapp.com`
+  - `https://master.d30wpikvvj1kc2.amplifyapp.com`
+  - `https://samvaad-saathi-frontend.vercel.app`
+- Staging:
+  - `https://staging.d1ylkz4mxcclag.amplifyapp.com` (active student staging app)
+  - `https://samvaad-saathi-staging.barabaricollective.org`
+  - `https://staging.dt9pv8g2dv65q.amplifyapp.com`
+  - `https://staging.d36hlrn367i0rr.amplifyapp.com`
 
 ```json
-[
-  {
-    "AllowedHeaders": [
-      "Content-Type",
-      "Content-Length",
-      "x-amz-*"
-    ],
-    "AllowedMethods": [
-      "POST",
-      "PUT",
-      "HEAD"
-    ],
-    "AllowedOrigins": [
-      "https://samvaad-saathi.barabaricollective.org",
-      "https://staging.d1ylkz4mxcclag.amplifyapp.com"
-    ],
-    "ExposeHeaders": [
-      "ETag"
-    ],
-    "MaxAgeSeconds": 3600
-  }
-]
+{
+  "CORSRules": [
+    {
+      "AllowedHeaders": [
+        "Content-Type",
+        "Content-Length",
+        "x-amz-*"
+      ],
+      "AllowedMethods": [
+        "POST",
+        "PUT",
+        "HEAD"
+      ],
+      "AllowedOrigins": [
+        "https://samvaad-sathi.barabaricollective.org",
+        "https://www.samvaad-sathi.barabaricollective.org",
+        "https://samvaad-saathi.barabaricollective.org",
+        "https://main.d36hlrn367i0rr.amplifyapp.com",
+        "https://master.d30wpikvvj1kc2.amplifyapp.com",
+        "https://samvaad-saathi-frontend.vercel.app",
+        "https://samvaad-saathi-staging.barabaricollective.org",
+        "https://staging.dt9pv8g2dv65q.amplifyapp.com",
+        "https://staging.d36hlrn367i0rr.amplifyapp.com",
+        "https://staging.d1ylkz4mxcclag.amplifyapp.com"
+      ],
+      "ExposeHeaders": [
+        "ETag"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
 ```
 
 > For local development against a dev bucket, also include `http://localhost:3001` / `http://localhost:3000` in that dev bucket only. Keep any existing `GET` rules on the bucket intact when merging.
@@ -67,13 +87,13 @@ Apply the updated CORS configuration:
 ```bash
 aws s3api put-bucket-cors \
   --bucket "$AWS_S3_BUCKET_NAME" \
-  --cors-configuration '{"CORSRules": ...}'
+  --cors-configuration file://s3-communication-cors.json
 ```
 
 ### 3. Staging Verification (Smoke Test)
 
-1. Open the staging student frontend in a browser with DevTools Network tab open.
-2. Record and submit a short audio response on a published communication unit.
+1. Open each active staging student frontend origin in a browser with DevTools Network tab open.
+2. Record and submit a short audio response on a published communication unit from each origin.
 3. Confirm:
    - `POST /api/v2/communication/units/{slug}/attempts` returns `201` with `uploadUrl`.
    - Browser `OPTIONS` preflight + `POST` to S3 return `204` (or `200`, with `Access-Control-Allow-Origin` matching the staging frontend origin).

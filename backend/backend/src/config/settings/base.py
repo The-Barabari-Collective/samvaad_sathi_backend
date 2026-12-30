@@ -150,8 +150,10 @@ class BackendBaseSettings(BaseSettings):
         "https://staging.d1zdqqsxijaw3t.amplifyapp.com",
         # Samvaad Saathi Student frontend staging on Amplify
         "https://staging.d36hlrn367i0rr.amplifyapp.com",
-        # Samvaad Saathi Student frontend staging on Amplify (current app)
+        # Samvaad Saathi Student frontend staging on Amplify
         "https://staging.dt9pv8g2dv65q.amplifyapp.com",
+        # Samvaad Saathi Student frontend staging on Amplify (active student staging app)
+        "https://staging.d1ylkz4mxcclag.amplifyapp.com",
     ]
     ALLOWED_METHODS: list[str] = ["*"]
     ALLOWED_HEADERS: list[str] = ["*"]
