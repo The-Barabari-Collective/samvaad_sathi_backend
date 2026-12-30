@@ -427,12 +427,15 @@ def _courses_with_all_batches(
         return []
     if not allowed_cohort_ids:
         return list(allowed_course_ids)
-    if not cohort_course_map:
+    # Fail closed if any chosen batch cannot be matched to a course; otherwise an
+    # unmatched batch would make its course appear to have no batch limit and open
+    # the entire course.
+    if not cohort_course_map or any(
+        cid not in cohort_course_map for cid in allowed_cohort_ids
+    ):
         return []
     courses_with_specific = {
-        str(cohort_course_map[cid])
-        for cid in allowed_cohort_ids
-        if cid in cohort_course_map
+        str(cohort_course_map[cid]) for cid in allowed_cohort_ids
     }
     return [c for c in allowed_course_ids if c not in courses_with_specific]
 

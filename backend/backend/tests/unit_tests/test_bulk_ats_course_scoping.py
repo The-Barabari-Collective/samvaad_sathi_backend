@@ -569,3 +569,42 @@ async def test_handoff_load_enforces_course_and_batch_scope(monkeypatch):
     )
     loaded = await bulk_ats_handoff.load(fake_session_ok, [1001], staff)
     assert loaded == [c1]
+
+
+def test_courses_with_all_batches_fails_closed_when_any_batch_unmatched():
+    # Batch 7 (courseA) is missing from cohort_course_map while batch 8 (courseB) is present.
+    # Must fail closed and return [] so courseA does not open in full.
+    all_batches = bulk_ats_routes._courses_with_all_batches(
+        allowed_course_ids=["courseA", "courseB"],
+        allowed_cohort_ids=[7, 8],
+        cohort_course_map={8: "courseB"},
+    )
+    assert all_batches == []
+
+    other_batch_in_course_a = _make_batch(id=301, course_id="courseA", cohort_id=99)
+    chosen_batch_in_course_a = _make_batch(id=302, course_id="courseA", cohort_id=7)
+    assert (
+        bulk_ats_routes._batch_matches_scope(
+            other_batch_in_course_a,
+            allowed_course_ids=["courseA", "courseB"],
+            allowed_cohort_ids=[7, 8],
+            all_batches_course_ids=all_batches,
+        )
+        is False
+    )
+    assert (
+        bulk_ats_routes._batch_matches_scope(
+            chosen_batch_in_course_a,
+            allowed_course_ids=["courseA", "courseB"],
+            allowed_cohort_ids=[7, 8],
+            all_batches_course_ids=all_batches,
+        )
+        is True
+    )
+
+    # When every chosen batch is matched, courses with no chosen batch remain open in full.
+    assert bulk_ats_routes._courses_with_all_batches(
+        allowed_course_ids=["courseA", "courseB"],
+        allowed_cohort_ids=[8],
+        cohort_course_map={8: "courseB"},
+    ) == ["courseA"]
