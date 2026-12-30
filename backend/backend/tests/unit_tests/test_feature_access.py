@@ -18,7 +18,7 @@ def test_operation_revocation_is_independent():
 def test_unknown_or_incomplete_grants_rejected(policy):
     with pytest.raises(ValueError): validate_permissions(policy)
 
-@pytest.mark.parametrize("method,path,operation", [("POST","/v2/job-profiles/1/questions/generate","generate"),("POST","/v2/practice-templates/1/submit","publish"),("PATCH","/v2/assessment-roles/1/review","publish"),("GET","/v2/teams","read"),("DELETE","/v2/teams/1","delete"),("PUT","/v2/course-workspace/members/1/courses","update")])
+@pytest.mark.parametrize("method,path,operation", [("POST","/v2/job-profiles/1/questions/generate","generate"),("POST","/v2/practice-templates/1/submit","publish"),("PATCH","/v2/assessment-roles/1/review","publish"),("POST","/v2/staff/communication/units/1/publish","publish"),("POST","/v2/staff/communication/units/1/archive","delete"),("GET","/v2/teams","read"),("DELETE","/v2/teams/1","delete"),("PUT","/v2/course-workspace/members/1/courses","update")])
 def test_route_operations(method,path,operation):
     assert route_operation(method,path) == operation
 

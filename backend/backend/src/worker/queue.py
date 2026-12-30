@@ -9,6 +9,7 @@ is briefly down. This pool fails fast instead so enqueueing can stay best-effort
 import logging
 
 from arq.connections import ArqRedis, create_pool
+from arq.constants import result_key_prefix
 from arq.jobs import Job as ArqJob
 
 from src.config.manager import settings
@@ -102,3 +103,16 @@ async def get_job_status(job_id: str) -> dict:
     except Exception as exc:
         logger.warning("Failed to get arq job status for %s: %s", job_id, exc)
         return {"status": "unknown", "error": str(exc)}
+
+
+async def clear_completed_job(job_id: str) -> bool:
+    """Delete a finished/failed ARQ result key so a stalled job ID can be re-enqueued."""
+    pool = await _get_pool()
+    if pool is None:
+        return False
+    try:
+        await pool.delete(result_key_prefix + job_id)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to clear arq result key for %s: %s", job_id, exc)
+        return False

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import random
 import re
@@ -1174,6 +1175,8 @@ async def structured_output(
     user_content: Any,
     temperature: float = 0,
     max_tokens: int = 2048,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> tuple[T | None, str | None, int | None, str]:
     """Call the configured LLM provider (OpenAI or DeepSeek, see LLM_PROVIDER)
     asynchronously with JSON response_format and validate against a Pydantic model."""
@@ -1200,6 +1203,14 @@ async def structured_output(
         client = get_llm_client()
         if client is None:
             return None, None, None, model
+        client_overrides: dict[str, Any] = {}
+        if timeout is not None:
+            client_overrides["timeout"] = timeout
+        if max_retries is not None:
+            client_overrides["max_retries"] = max_retries
+        has_with_options = hasattr(client, "with_options")
+        if client_overrides and has_with_options:
+            client = client.with_options(**client_overrides)
         # gpt-5/o3/o4/gpt-4.1 require max_completion_tokens instead of max_tokens -
         # an OpenAI-specific quirk for their newer/reasoning model families. DeepSeek
         # doesn't have this distinction, so only check it when provider is openai.
@@ -1233,7 +1244,13 @@ async def structured_output(
             kwargs["temperature"] = temperature
         kwargs.update(get_provider_completion_kwargs())
         request_start = time.perf_counter()
-        resp = await client.chat.completions.create(**kwargs)
+        if timeout is not None and not has_with_options:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(**kwargs),
+                timeout=timeout,
+            )
+        else:
+            resp = await client.chat.completions.create(**kwargs)
         openai_latency_ms = int(
             (time.perf_counter() - request_start) * 1000
         )
