@@ -66,6 +66,7 @@ async def test_enqueue_ai_interview_score_skips_mock_interviews(monkeypatch):
 async def test_enqueue_ai_interview_score_enqueues_assessment(monkeypatch):
     enqueued = AsyncMock(return_value=True)
     monkeypatch.setattr("src.worker.queue.enqueue_job", enqueued)
+    monkeypatch.setattr(bi.settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", True)
 
     assessment = SimpleNamespace(
         id=42,
@@ -97,6 +98,7 @@ async def test_enqueue_ai_interview_score_enqueues_assessment(monkeypatch):
 async def test_enqueue_human_interview_score_requires_release(monkeypatch):
     enqueued = AsyncMock(return_value=True)
     monkeypatch.setattr("src.worker.queue.enqueue_job", enqueued)
+    monkeypatch.setattr(bi.settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", True)
 
     unreleased = SimpleNamespace(
         id=7,
@@ -145,6 +147,7 @@ async def test_submit_interview_score_to_barabari_http_contract(monkeypatch):
         return orig_client(*args, **kwargs)
 
     monkeypatch.setattr(bi.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(bi.settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", True)
     monkeypatch.setattr(bi.settings, "SAMPARK_SAATHI_BASE_URL", "https://sampark.test")
     monkeypatch.setattr(bi.settings, "SAMPARK_SAATHI_API_KEY", "secret-key")
 
@@ -174,6 +177,7 @@ async def test_submit_interview_score_to_barabari_4xx_is_permanent(monkeypatch):
         return orig_client(*args, **kwargs)
 
     monkeypatch.setattr(bi.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(bi.settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", True)
     monkeypatch.setattr(bi.settings, "SAMPARK_SAATHI_BASE_URL", "https://sampark.test")
     monkeypatch.setattr(bi.settings, "SAMPARK_SAATHI_API_KEY", "secret-key")
 
@@ -278,12 +282,22 @@ async def test_placement_score_cards_access_and_aggregation(monkeypatch):
         def all(self):
             return self._rows
 
+    class _Scalars:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
     class _Result:
         def __init__(self, rows):
             self._rows = rows
 
         def all(self):
             return self._rows
+
+        def scalars(self):
+            return _Scalars(self._rows)
 
         def scalars(self):
             return _Scalars(self._rows)
@@ -341,3 +355,147 @@ async def test_placement_score_cards_access_and_aggregation(monkeypatch):
     assert item["latestResume"]["score"] == 70
     assert item["courses"] == ["Full Stack Web"]
     assert item["batches"] == ["Batch 14"]
+
+
+async def test_pr205_interview_score_disabled_by_default_and_slow_job_registered(monkeypatch):
+    from src.worker.queue import SLOW_JOBS
+
+    assert "submit_interview_score_task" in SLOW_JOBS
+
+    enqueued = AsyncMock(return_value=True)
+    monkeypatch.setattr("src.worker.queue.enqueue_job", enqueued)
+    monkeypatch.setattr(bi.settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", False)
+
+    assessment = SimpleNamespace(
+        id=42,
+        user_id=1,
+        interview_mode="assessment",
+        track="Full Stack",
+        job_profile_id=None,
+        completed_at=dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc),
+    )
+    ok = await bi.enqueue_ai_interview_score(
+        AsyncMock(),
+        assessment,
+        {"scoreSummary": {"knowledgeCompetence": {"percentage": 84}, "speechAndStructure": {"percentage": 76}}},
+        student_unique_id="STU-42",
+    )
+    assert ok is False
+    enqueued.assert_not_awaited()
+
+
+async def test_pr205_program_team_lead_rejected_and_incomplete_scores_handled(monkeypatch):
+    import fastapi
+
+    program_lead = SimpleNamespace(id=88, role="team lead", _token_role="team lead", is_admin=False)
+    monkeypatch.setattr("src.api.routes.placement_score_cards.is_admin_user", lambda _u: False)
+    monkeypatch.setattr(
+        "src.api.routes.placement_score_cards.who_is",
+        AsyncMock(return_value=SimpleNamespace(program=True, placement=False)),
+    )
+    with pytest.raises(fastapi.HTTPException) as exc:
+        await _require_placement_reader(program_lead, AsyncMock())
+    assert exc.value.status_code == 403
+
+    placement_user = SimpleNamespace(id=5, role="placement_com", _token_role="placement_com", is_admin=False)
+
+    # Student 1: resume=100 only (samvaadScore=50, incomplete); Student 2: all 3 at 80 (complete)
+    s_incomplete = SimpleNamespace(
+        id=201,
+        student_id="STU-201",
+        name="Bala",
+        email="bala@example.com",
+        university="Univ",
+        degree="B.Tech",
+        target_position="Backend",
+    )
+    s_complete = SimpleNamespace(
+        id=202,
+        student_id="STU-202",
+        name="Chitra",
+        email="chitra@example.com",
+        university="Univ",
+        degree="B.Tech",
+        target_position="Backend",
+    )
+    ai_interview = SimpleNamespace(
+        id=502,
+        user_id=202,
+        interview_mode="assessment",
+        difficulty="intermediate",
+        track="Backend",
+        completed_at=dt.datetime(2026, 12, 19, tzinfo=dt.timezone.utc),
+        created_at=dt.datetime(2026, 12, 19, tzinfo=dt.timezone.utc),
+    )
+    ai_report = {
+        "scoreSummary": {
+            "knowledgeCompetence": {"percentage": 80, "criteria": {}},
+            "speechAndStructure": {"percentage": 80, "criteria": {}},
+        }
+    }
+    human_row = SimpleNamespace(
+        id=602,
+        student_id=202,
+        result="selected",
+        role_name="Backend",
+        title="Round",
+        result_released_at=dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc),
+        ends_at=dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc),
+    )
+    human_card = SimpleNamespace(scale=5, answers=[{"score": 4}], criteria=[])
+    resume_incomplete = SimpleNamespace(
+        id=701,
+        analysis_result={"atsScore": 100},
+        target_role="Backend",
+        created_at=dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc),
+    )
+    resume_complete = SimpleNamespace(
+        id=702,
+        analysis_result={"atsScore": 80},
+        target_role="Backend",
+        created_at=dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc),
+    )
+
+    class _Scalars:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class _Result:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+        def scalars(self):
+            return _Scalars(self._rows)
+
+    session = AsyncMock()
+    session.execute = AsyncMock(
+        side_effect=[
+            _Result([(ai_interview, s_complete, ai_report, "Backend")]),
+            _Result([(human_row, s_complete, human_card)]),
+            _Result([(resume_incomplete, s_incomplete), (resume_complete, s_complete)]),
+            _Result([]),
+            _Result([]),
+        ]
+    )
+
+    payload = await list_placement_score_cards(
+        response=fastapi.Response(),
+        search=None,
+        mode="all",
+        min_score=None,
+        sort="highest",
+        page=1,
+        page_size=25,
+        include_reports=False,
+        user=placement_user,
+        session=session,
+    )
+    assert payload["summary"]["highPerformers"] == 1
+    assert [i["studentId"] for i in payload["items"]] == [202, 201]
+    assert payload["items"][0]["latestAssessment"]["studentReport"] is None

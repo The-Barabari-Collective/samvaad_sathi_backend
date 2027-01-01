@@ -233,6 +233,13 @@ async def submit_interview_score_to_barabari(
     Mock interviews must never be passed here. Raises on transient failures so
     arq's retry mechanism handles delivery without blocking API requests.
     """
+    if not getattr(settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", False):
+        logger.debug(
+            "Skipping interview-score callback for %s (SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED=False)",
+            student_id,
+        )
+        return
+
     api_key = settings.SAMPARK_SAATHI_API_KEY
     base_url = settings.SAMPARK_SAATHI_BASE_URL
 
@@ -305,6 +312,9 @@ async def enqueue_ai_interview_score(
     from src.services.result_release import withheld
     from src.worker.queue import enqueue_job
 
+    if not getattr(settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", False):
+        return False
+
     if getattr(interview, "interview_mode", None) != "assessment" or withheld(interview):
         return False
 
@@ -361,6 +371,9 @@ async def enqueue_human_interview_score(
     import sqlalchemy as sa
     from src.models.db.user import User
     from src.worker.queue import enqueue_job
+
+    if not getattr(settings, "SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", False):
+        return False
 
     if getattr(row, "result_released_at", None) is None:
         return False

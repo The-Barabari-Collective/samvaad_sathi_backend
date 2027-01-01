@@ -417,17 +417,145 @@ def _is_restricted_bulk_ats_staff(user: User) -> bool:
     return bool(course_ids or cohort_ids)
 
 
+def _courses_with_all_batches(
+    allowed_course_ids: list[str],
+    allowed_cohort_ids: list[int],
+    cohort_course_map: dict[int, str] | None = None,
+) -> list[str]:
+    """Courses in allowed_course_ids that have no specific batch selected."""
+    if not allowed_course_ids:
+        return []
+    if not allowed_cohort_ids:
+        return list(allowed_course_ids)
+    # Fail closed if any chosen batch cannot be matched to a course; otherwise an
+    # unmatched batch would make its course appear to have no batch limit and open
+    # the entire course.
+    if not cohort_course_map or any(
+        cid not in cohort_course_map for cid in allowed_cohort_ids
+    ):
+        return []
+    courses_with_specific = {
+        str(cohort_course_map[cid]) for cid in allowed_cohort_ids
+    }
+    return [c for c in allowed_course_ids if c not in courses_with_specific]
+
+
+async def _resolve_cohort_course_map(
+    session: SQLAlchemyAsyncSession | None,
+    cohort_ids: list[int],
+) -> dict[int, str]:
+    if not cohort_ids or session is None or not hasattr(session, "execute"):
+        return {}
+    mapping: dict[int, str] = {}
+    try:
+        from src.models.db.cohort import Cohort
+
+        rows = (
+            await session.execute(
+                sa.select(Cohort.id, Cohort.course_id).where(Cohort.id.in_(cohort_ids))
+            )
+        ).all()
+        for cid, course_id in rows:
+            norm = _normalize_course_id(course_id)
+            if cid is not None and norm:
+                mapping[int(cid)] = norm
+    except Exception:
+        pass
+
+    missing = [cid for cid in cohort_ids if cid not in mapping]
+    if missing:
+        try:
+            batch_rows = (
+                await session.execute(
+                    sa.select(BulkATSBatch.cohort_id, BulkATSBatch.course_id).where(
+                        BulkATSBatch.cohort_id.in_(missing),
+                        BulkATSBatch.course_id.is_not(None),
+                    )
+                )
+            ).all()
+            for cid, course_id in batch_rows:
+                norm = _normalize_course_id(course_id)
+                if cid is not None and norm and int(cid) not in mapping:
+                    mapping[int(cid)] = norm
+        except Exception:
+            pass
+
+    missing = [cid for cid in cohort_ids if cid not in mapping]
+    if missing:
+        try:
+            from src.services.barabari_integration import batches_connection
+            from src.services.student_placement import open_batches
+
+            base, key = batches_connection()
+            if base and key:
+                open_items, _ = await open_batches()
+                missing_set = set(missing)
+                for item in open_items:
+                    try:
+                        bid = int(item.batchId)
+                    except (TypeError, ValueError):
+                        continue
+                    norm = _normalize_course_id(getattr(item, "course", None))
+                    if bid in missing_set and norm and bid not in mapping:
+                        mapping[bid] = norm
+        except Exception:
+            pass
+    return mapping
+
+
+async def _resolve_user_bulk_ats_scope(
+    user: User,
+    session: SQLAlchemyAsyncSession | None,
+) -> tuple[list[str], list[int], list[str]]:
+    """Returns (allowed_course_ids, allowed_cohort_ids, all_batches_course_ids).
+
+    Falls back to People & Access course grants when Bulk ATS scope is empty.
+    """
+    if is_admin_user(user):
+        return [], [], []
+    course_ids, cohort_ids = _user_bulk_ats_scope(user)
+    if not course_ids and not cohort_ids and session is not None and hasattr(session, "execute"):
+        try:
+            from src.services.course_access import grants_for
+
+            grants = await grants_for(user, session)
+            course_ids = sorted(
+                {
+                    norm
+                    for g in grants
+                    for c in g.course_ids
+                    if (norm := _normalize_course_id(c)) is not None
+                }
+            )
+        except Exception:
+            pass
+    cohort_course_map = (
+        await _resolve_cohort_course_map(session, cohort_ids)
+        if (course_ids and cohort_ids)
+        else {}
+    )
+    all_batches_courses = _courses_with_all_batches(
+        course_ids, cohort_ids, cohort_course_map
+    )
+    return course_ids, cohort_ids, all_batches_courses
+
+
 def _batch_matches_scope(
     batch: BulkATSBatch,
     allowed_course_ids: list[str],
     allowed_cohort_ids: list[int],
+    all_batches_course_ids: list[str] | None = None,
 ) -> bool:
     batch_cohort_id = getattr(batch, "cohort_id", None)
     batch_course_id = _normalize_course_id(getattr(batch, "course_id", None))
     if allowed_cohort_ids:
+        if batch_cohort_id in allowed_cohort_ids:
+            return True
+        if all_batches_course_ids and batch_course_id in all_batches_course_ids:
+            return True
         if batch_cohort_id is None:
             return bool(allowed_course_ids and batch_course_id in allowed_course_ids)
-        return batch_cohort_id in allowed_cohort_ids
+        return False
     if allowed_course_ids:
         return batch_course_id in allowed_course_ids
     return True
@@ -537,9 +665,14 @@ async def _can_user_access_batch(
     if is_admin_user(current_user):
         return True
 
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    session = getattr(repo, "session", None)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(current_user, session)
+    )
     if allowed_course_ids or allowed_cohort_ids:
-        return _batch_matches_scope(batch, allowed_course_ids, allowed_cohort_ids)
+        return _batch_matches_scope(
+            batch, allowed_course_ids, allowed_cohort_ids, all_batches_courses
+        )
 
     if batch.created_by == getattr(current_user, "id", None):
         return True
@@ -573,19 +706,27 @@ async def _get_authorized_batch(
     *,
     batch_id: int,
     current_user: User,
+    allow_deleted: bool = False,
 ):
     batch = await repo.get_batch(batch_id)
     if batch is None:
         raise HTTPException(status_code=404, detail="Batch not found")
     allowed = await _can_user_access_batch(repo, current_user, batch)
     if not allowed:
-        if _is_restricted_bulk_ats_staff(current_user):
+        session = getattr(repo, "session", None)
+        c_ids, b_ids, _ = await _resolve_user_bulk_ats_scope(current_user, session)
+        if c_ids or b_ids:
             raise HTTPException(
                 status_code=403,
                 detail="This screening run is outside your assigned course or batch scope.",
             )
         # Do not reveal that another recruiter's batch exists.
         raise HTTPException(status_code=404, detail="Batch not found")
+    if not allow_deleted and getattr(batch, "deleted_at", None) is not None:
+        raise HTTPException(
+            status_code=404,
+            detail="This screening run is in Deleted screenings. Restore it to open.",
+        )
     return batch
 
 
@@ -600,12 +741,19 @@ async def _get_authorized_candidate(
         raise HTTPException(status_code=404, detail="Candidate not found")
     allowed = await _can_user_access_batch(repo, current_user, candidate.batch)
     if not allowed:
-        if _is_restricted_bulk_ats_staff(current_user):
+        session = getattr(repo, "session", None)
+        c_ids, b_ids, _ = await _resolve_user_bulk_ats_scope(current_user, session)
+        if c_ids or b_ids:
             raise HTTPException(
                 status_code=403,
                 detail="This screening run is outside your assigned course or batch scope.",
             )
         raise HTTPException(status_code=404, detail="Candidate not found")
+    if getattr(candidate.batch, "deleted_at", None) is not None:
+        raise HTTPException(
+            status_code=404,
+            detail="This screening run is in Deleted screenings. Restore it to open.",
+        )
     return candidate
 
 
@@ -728,9 +876,20 @@ async def create_batch(
     session: SQLAlchemyAsyncSession = Depends(get_async_session),
 ):
     normalized_course_id = _normalize_course_id(course_id)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(current_user, session)
+    )
     if allowed_cohort_ids:
-        if cohort_id is None or cohort_id not in allowed_cohort_ids:
+        in_all_batches_course = bool(
+            normalized_course_id and normalized_course_id in all_batches_courses
+        )
+        if cohort_id is None:
+            if not (allowed_course_ids and normalized_course_id in allowed_course_ids):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Selected batch is outside your assigned cohort scope.",
+                )
+        elif cohort_id not in allowed_cohort_ids and not in_all_batches_course:
             raise HTTPException(
                 status_code=403,
                 detail="Selected batch is outside your assigned cohort scope.",
@@ -771,11 +930,7 @@ async def create_batch(
     parsed_preferred_skills = _parse_skills(preferred_skills)
     normalized_role_description = role_description.strip()
     repo = BulkATSCRUDRepository(session)
-    is_team_lead = (
-        False
-        if is_admin_user(current_user)
-        else bool(await _get_led_team_ids(current_user, session))
-    )
+    is_team_lead = await _is_team_lead_for_jd(current_user, session)
     if normalized_course_id:
         get_jd_fn = getattr(repo, "get_course_default_jd", None)
         default_jd = (
@@ -909,7 +1064,9 @@ async def list_batches(
 ):
     repo = BulkATSCRUDRepository(session)
     normalized_course_id = _normalize_course_id(course_id)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(current_user, session)
+    )
     is_restricted = bool(allowed_course_ids or allowed_cohort_ids)
     can_view_all = False
     if is_admin_user(current_user):
@@ -928,16 +1085,19 @@ async def list_batches(
             except Exception:
                 pass
 
-    batches = await repo.list_batches(
-        created_by=None,
-        visible_to=None if (can_view_all or is_restricted) else current_user.id,
-        course_id=normalized_course_id,
-        cohort_id=cohort_id,
-        allowed_course_ids=allowed_course_ids if is_restricted else None,
-        allowed_cohort_ids=allowed_cohort_ids if is_restricted else None,
-        limit=min(limit, 200),
-        offset=offset,
-    )
+    list_kwargs: dict[str, Any] = {
+        "created_by": None,
+        "visible_to": None if (can_view_all or is_restricted) else current_user.id,
+        "course_id": normalized_course_id,
+        "cohort_id": cohort_id,
+        "allowed_course_ids": allowed_course_ids if is_restricted else None,
+        "allowed_cohort_ids": allowed_cohort_ids if is_restricted else None,
+        "limit": min(limit, 200),
+        "offset": offset,
+    }
+    if all_batches_courses and allowed_cohort_ids:
+        list_kwargs["all_batches_course_ids"] = all_batches_courses
+    batches = await repo.list_batches(**list_kwargs)
     # Self-heal stale processing states left by an interrupted worker after all
     # candidate rows had already reached a terminal state.
     for batch in batches:
@@ -1002,7 +1162,9 @@ async def list_deleted_batches(
 ):
     await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(current_user, session)
+    )
     is_restricted = bool(allowed_course_ids or allowed_cohort_ids)
     can_view_all = is_admin_user(current_user) or (
         not is_restricted
@@ -1012,14 +1174,17 @@ async def list_deleted_batches(
         in _CROSS_BATCH_VIEW_ROLES
     )
     try:
-        batches = await repo.list_batches(
-            visible_to=None if (can_view_all or is_restricted) else current_user.id,
-            allowed_course_ids=allowed_course_ids or None,
-            allowed_cohort_ids=allowed_cohort_ids or None,
-            deleted_only=True,
-            limit=min(limit, 100),
-            offset=max(offset, 0),
-        )
+        trash_kwargs: dict[str, Any] = {
+            "visible_to": None if (can_view_all or is_restricted) else current_user.id,
+            "allowed_course_ids": allowed_course_ids or None,
+            "allowed_cohort_ids": allowed_cohort_ids or None,
+            "deleted_only": True,
+            "limit": min(limit, 100),
+            "offset": max(offset, 0),
+        }
+        if all_batches_courses:
+            trash_kwargs["all_batches_course_ids"] = all_batches_courses
+        batches = await repo.list_batches(**trash_kwargs)
         resolved_names = await _resolve_course_cohort_names_bulk(
             session,
             [(b.course_id, b.cohort_id, b.course_name, b.cohort_name) for b in batches],
@@ -1030,7 +1195,7 @@ async def list_deleted_batches(
         logger.exception("Failed to list deleted batches")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to load deleted screenings: {exc}",
+            detail="Failed to load deleted screenings. Please try again.",
         ) from exc
     items = []
     for b, (c_name, co_name) in zip(batches, resolved_names):
@@ -1131,7 +1296,7 @@ async def delete_batch(
     await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
     batch = await _get_authorized_batch(
-        repo, batch_id=batch_id, current_user=current_user
+        repo, batch_id=batch_id, current_user=current_user, allow_deleted=True
     )
     if not hard:
         if getattr(batch, "deleted_at", None) is not None:
@@ -1152,7 +1317,7 @@ async def delete_batch(
             logger.exception("Failed to soft-delete batch %s", batch_id)
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to move screening run to Deleted screenings: {exc}",
+                detail="Failed to move screening run to Deleted screenings. Please try again.",
             ) from exc
         return
     candidates = await repo.list_candidates(
@@ -1184,7 +1349,7 @@ async def restore_batch(
     await _require_batch_delete_access(current_user, session)
     repo = BulkATSCRUDRepository(session)
     batch = await _get_authorized_batch(
-        repo, batch_id=batch_id, current_user=current_user
+        repo, batch_id=batch_id, current_user=current_user, allow_deleted=True
     )
     if getattr(batch, "deleted_at", None) is None:
         raise HTTPException(
@@ -1204,7 +1369,7 @@ async def restore_batch(
         logger.exception("Failed to restore batch %s", batch_id)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to restore screening run: {exc}",
+            detail="Failed to restore screening run. Please try again.",
         ) from exc
     return {"restored": True, "batchId": restored.id}
 
@@ -2612,7 +2777,9 @@ async def get_bulk_ats_self(
     is_admin = is_admin_user(current_user)
     is_super_admin = is_super_admin_user(current_user)
     is_team_lead = False if is_admin else bool(await _get_led_team_ids(current_user, session))
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(current_user)
+    allowed_course_ids, allowed_cohort_ids, _ = await _resolve_user_bulk_ats_scope(
+        current_user, session
+    )
 
     return {
         "email": current_user.email,
@@ -2916,9 +3083,15 @@ async def _get_course_member_recipient_ids(
     ids: set[int] = set()
     norm_course = str(course_id)
 
-    user_res = await session.execute(
-        sa.select(User.id, User.bulk_ats_course_ids, User.role)
+    user_stmt = sa.select(User.id, User.bulk_ats_course_ids, User.role).where(
+        sa.or_(
+            User.bulk_ats_course_ids.is_not(None),
+            User.role.in_(["program_staff", "placement_staff", "recruiter"]),
+        )
     )
+    if exclude_user_id is not None:
+        user_stmt = user_stmt.where(User.id != exclude_user_id)
+    user_res = await session.execute(user_stmt)
     user_rows = user_res.all() if hasattr(user_res, "all") else []
     if isinstance(user_rows, (list, tuple)):
         for uid, course_ids, role in user_rows:
@@ -2931,12 +3104,14 @@ async def _get_course_member_recipient_ids(
             elif role in {"program_staff", "placement_staff", "recruiter"} and not course_ids:
                 ids.add(int(uid))
 
-    tm_res = await session.execute(
-        sa.select(TeamMember.user_id, TeamMember.course_ids).where(
-            TeamMember.status == "active",
-            TeamMember.user_id.is_not(None),
-        )
+    tm_stmt = sa.select(TeamMember.user_id, TeamMember.course_ids).where(
+        TeamMember.status == "active",
+        TeamMember.user_id.is_not(None),
+        TeamMember.course_ids.is_not(None),
     )
+    if exclude_user_id is not None:
+        tm_stmt = tm_stmt.where(TeamMember.user_id != exclude_user_id)
+    tm_res = await session.execute(tm_stmt)
     tm_rows = tm_res.all() if hasattr(tm_res, "all") else []
     if isinstance(tm_rows, (list, tuple)):
         for uid, course_ids in tm_rows:
@@ -3002,24 +3177,28 @@ async def upsert_course_default_description(
             status_code=400,
             detail="Job description must be at least 50 characters.",
         )
-    def _normalize_skill_list(raw: list[str] | str | None) -> list[str]:
+    def _normalize_skill_list(raw: list[str] | str | None) -> list[str] | None:
         if raw is None:
-            return []
+            return None
         if isinstance(raw, str):
             return _parse_skills(raw)
         return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
 
-    record = await repo.upsert_course_default_jd(
-        course_id=normalized_course_id,
-        course_name=payload.course_name.strip() if payload.course_name else None,
-        job_description=cleaned_jd,
-        filename=payload.filename.strip() if payload.filename else None,
-        required_skills=_normalize_skill_list(payload.required_skills),
-        preferred_skills=_normalize_skill_list(payload.preferred_skills),
-        updated_by=current_user.id,
-        updated_by_name=current_user.name or current_user.email,
-        updated_by_email=current_user.email,
-    )
+    update_filename = "filename" in payload.model_fields_set
+    upsert_kwargs: dict[str, Any] = {
+        "course_id": normalized_course_id,
+        "course_name": payload.course_name.strip() if payload.course_name else None,
+        "job_description": cleaned_jd,
+        "filename": payload.filename.strip() if payload.filename else None,
+        "required_skills": _normalize_skill_list(payload.required_skills),
+        "preferred_skills": _normalize_skill_list(payload.preferred_skills),
+        "updated_by": current_user.id,
+        "updated_by_name": current_user.name or current_user.email,
+        "updated_by_email": current_user.email,
+    }
+    if not update_filename:
+        upsert_kwargs["update_filename"] = False
+    record = await repo.upsert_course_default_jd(**upsert_kwargs)
     if active_grant is not None:
         resolve_fn = getattr(repo, "resolve_course_jd_request", None)
         if callable(resolve_fn):
@@ -3146,6 +3325,24 @@ async def resolve_course_jd_change_request(
     record = await repo.get_course_jd_request(request_id=request_id)
     if record is None:
         raise HTTPException(status_code=404, detail="JD change request not found")
+    if getattr(record, "status", None) != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This JD change request has already been resolved.",
+        )
+    if not is_admin_user(current_user):
+        allowed_course_ids, _, _ = await _resolve_user_bulk_ats_scope(
+            current_user, session
+        )
+        if (
+            allowed_course_ids
+            and _normalize_course_id(getattr(record, "course_id", None))
+            not in allowed_course_ids
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Selected course is outside your assigned course scope.",
+            )
     updated = await repo.resolve_course_jd_request(
         record=record,
         status=payload.status,

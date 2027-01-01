@@ -463,6 +463,7 @@ class BackendBaseSettings(BaseSettings):
     # the worker refuse to start if SAMPARK_SAATHI_BASE_URL or SAMPARK_SAATHI_API_KEY is empty,
     # instead of skipping every callback with only a log line. Turn off for local work and tests.
     SAMPARK_INTEGRATION_ENABLED: bool = decouple.config("SAMPARK_INTEGRATION_ENABLED", cast=bool, default=True)  # type: ignore
+    SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED: bool = decouple.config("SAMPARK_INTERVIEW_SCORE_CALLBACK_ENABLED", cast=bool, default=False)  # type: ignore
     # Where Samvaad reads Sampark's open batches and reports a learner's batch choice. Optional:
     # when empty the SAMPARK_SAATHI_* pair above is used. Set these to point the batch list at
     # one Sampark while the resume-score callback stays on another.

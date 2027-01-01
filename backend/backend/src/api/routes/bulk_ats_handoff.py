@@ -15,13 +15,19 @@ from src.api.dependencies.admin import (
     normalize_role,
 )
 from src.api.dependencies.session import get_async_session
-from src.api.routes.bulk_ats import _batch_matches_scope, _user_bulk_ats_scope
+from src.api.routes.bulk_ats import (
+    _batch_matches_scope,
+    _resolve_user_bulk_ats_scope,
+)
 from src.models.db.bulk_ats import BulkATSBatch, BulkATSCandidate, BulkATSHandoffMessage, BulkATSPitch
 from src.models.db.notification import Notification
 from src.models.db.team import Team
 from src.models.db.team_member import TeamMember
 from src.models.db.user import User
-from src.repository.crud.bulk_ats import BulkATSCRUDRepository
+from src.repository.crud.bulk_ats import (
+    BulkATSCRUDRepository,
+    build_bulk_ats_scope_filter,
+)
 from src.services.ai_resume.bulk.deepseek_feedback import generate_company_pitch_summary
 from src.services.email.bulk_ats_emails import build_company_pitch_email
 from src.services.email.sender import send_email
@@ -167,7 +173,7 @@ async def prefills(session, batches) -> dict[int, dict]:
     return out
 
 
-async def load(session, ids: list[int]) -> list[BulkATSCandidate]:
+async def load(session, ids: list[int], user=None) -> list[BulkATSCandidate]:
     rows = list(
         (
             await session.execute(
@@ -177,6 +183,36 @@ async def load(session, ids: list[int]) -> list[BulkATSCandidate]:
     )
     if len(rows) != len(set(ids)):
         raise fastapi.HTTPException(404, "Some of these people are no longer available. Refresh and try again.")
+    batch_ids = {r.batch_id for r in rows}
+    batches = {
+        b.id: b
+        for b in (
+            await session.execute(
+                sa.select(BulkATSBatch).where(BulkATSBatch.id.in_(batch_ids))
+            )
+        ).scalars()
+    }
+    if user is not None:
+        allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+            await _resolve_user_bulk_ats_scope(user, session)
+        )
+        if allowed_course_ids or allowed_cohort_ids:
+            for r in rows:
+                batch = batches.get(r.batch_id)
+                if batch is None or not _batch_matches_scope(
+                    batch, allowed_course_ids, allowed_cohort_ids, all_batches_courses
+                ):
+                    raise fastapi.HTTPException(
+                        403,
+                        "This candidate is outside your assigned course and batch scope.",
+                    )
+    for r in rows:
+        batch = batches.get(r.batch_id)
+        if batch is None or getattr(batch, "deleted_at", None) is not None:
+            raise fastapi.HTTPException(
+                404,
+                "This screening run is in Deleted screenings. Restore it to open.",
+            )
     return rows
 
 
@@ -288,16 +324,18 @@ async def board(
     base = [c.merged_into_id.is_(None)]
     if run:
         base.append(c.batch_id == run)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
-    scope_filter = None
-    if allowed_cohort_ids:
-        scope_filter = BulkATSBatch.cohort_id.in_(allowed_cohort_ids)
-    elif allowed_course_ids:
-        scope_filter = sa.cast(BulkATSBatch.course_id, sa.String).in_(allowed_course_ids)
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(user, session)
+    )
+    scope_filter = build_bulk_ats_scope_filter(
+        allowed_course_ids, allowed_cohort_ids, all_batches_courses
+    )
+    batch_where = BulkATSBatch.deleted_at.is_(None)
     if scope_filter is not None:
-        base.append(
-            c.batch_id.in_(sa.select(BulkATSBatch.id).where(scope_filter))
-        )
+        batch_where = sa.and_(batch_where, scope_filter)
+    base.append(
+        c.batch_id.in_(sa.select(BulkATSBatch.id).where(batch_where))
+    )
     toshare = sa.and_(c.handoff_status.in_(SCREENED), c.reviewer_decision == "shortlist")
     conditions = {"toshare": toshare, **{k: c.handoff_status == v for k, v in CARD.items()}}
     # Everyone Program has ever handed to Placement, whatever happened next.
@@ -363,9 +401,16 @@ async def person(candidate_id: int, user=fastapi.Depends(get_current_bulk_ats_us
     if row is None or (not who.program and row.handoff_status in SCREENED):
         raise fastapi.HTTPException(404, "This person is not available.")
     batch = await session.get(BulkATSBatch, row.batch_id)
-    allowed_course_ids, allowed_cohort_ids = _user_bulk_ats_scope(user)
+    if batch is None or getattr(batch, "deleted_at", None) is not None:
+        raise fastapi.HTTPException(404, "This screening run is in Deleted screenings. Restore it to open.")
+    allowed_course_ids, allowed_cohort_ids, all_batches_courses = (
+        await _resolve_user_bulk_ats_scope(user, session)
+    )
     if (allowed_course_ids or allowed_cohort_ids) and (
-        batch is None or not _batch_matches_scope(batch, allowed_course_ids, allowed_cohort_ids)
+        batch is None
+        or not _batch_matches_scope(
+            batch, allowed_course_ids, allowed_cohort_ids, all_batches_courses
+        )
     ):
         raise fastapi.HTTPException(403, "This candidate is outside your assigned course and batch scope.")
     messages = list((await session.execute(sa.select(BulkATSHandoffMessage).where(BulkATSHandoffMessage.candidate_id == candidate_id).order_by(BulkATSHandoffMessage.id.desc()))).scalars())
@@ -384,7 +429,7 @@ class Note(pydantic.BaseModel):
 @router.post("/{candidate_id}/note")
 async def save_note(candidate_id: int, body: Note, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, [candidate_id])
+    rows = await load(session, [candidate_id], user)
     text = body.note.strip()
     rows[0].placement_notes = text or None
     log(session, candidate_id, user, "note", text or "Cleared the Placement note.")
@@ -401,7 +446,7 @@ async def share(
     session=fastapi.Depends(get_async_session),
 ):
     await require(user, session, "program")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, SCREENED, "Sharing")
     now = dt.datetime.now(UTC)
     note = (body.notes or "").strip() or None
@@ -491,7 +536,7 @@ async def share(
 @router.post("/accept")
 async def accept(body: Ids, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, ("shared_with_placement", "needs_info"), "Accepting")
     now = dt.datetime.now(UTC)
     for c in rows:
@@ -505,7 +550,7 @@ async def accept(body: Ids, user=fastapi.Depends(get_current_bulk_ats_user), ses
 @router.post("/ask")
 async def ask(body: Ask, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, ("shared_with_placement",), "Asking")
     text = body.question.strip()
     for c in rows:
@@ -519,7 +564,7 @@ async def ask(body: Ask, user=fastapi.Depends(get_current_bulk_ats_user), sessio
 @router.post("/reply")
 async def reply(body: Reply, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "program")
-    rows = await load(session, [body.candidate_id])
+    rows = await load(session, [body.candidate_id], user)
     only_from(rows, ("needs_info",), "Replying")
     c, text = rows[0], body.reply.strip()
     c.handoff_status = "shared_with_placement"
@@ -533,7 +578,7 @@ async def reply(body: Reply, user=fastapi.Depends(get_current_bulk_ats_user), se
 @router.post("/decline")
 async def decline(body: Decline, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, ("shared_with_placement", "needs_info", "accepted_in_placement"), "Declining")
     text, now = body.reason.strip(), dt.datetime.now(UTC)
     for c in rows:
@@ -547,7 +592,7 @@ async def decline(body: Decline, user=fastapi.Depends(get_current_bulk_ats_user)
 @router.post("/move-back")
 async def move_back(body: Ids, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, ("rejected",), "Moving back")
     for c in rows:
         c.handoff_status = "shared_with_placement"
@@ -588,7 +633,7 @@ async def _deliver(session, user, rows, batch, company, hr_name, hr_email, notes
 @router.post("/pitch")
 async def pitch(body: Pitch, user=fastapi.Depends(get_current_bulk_ats_user), session=fastapi.Depends(get_async_session)):
     await require(user, session, "placement")
-    rows = await load(session, body.candidate_ids)
+    rows = await load(session, body.candidate_ids, user)
     only_from(rows, ("shared_with_placement", "needs_info", "accepted_in_placement", "referred_to_hr", *SCREENED), "Pitching")
     runs = defaultdict(list)
     for c in rows:
@@ -611,7 +656,7 @@ async def resend(pitch_id: int, user=fastapi.Depends(get_current_bulk_ats_user),
         raise fastapi.HTTPException(404, "This email was not found.")
     if old.delivered:
         raise fastapi.HTTPException(409, "This email was already delivered.")
-    rows = await load(session, [old.candidate_id])
+    rows = await load(session, [old.candidate_id], user)
     ok = await _deliver(session, user, rows, await session.get(BulkATSBatch, rows[0].batch_id), old.company_name, old.hr_name, old.hr_email, old.custom_notes, old.include_resume_links)
     await session.commit()
     return {"delivered": 1 if ok else 0, "failed": 0 if ok else 1}

@@ -449,3 +449,255 @@ async def test_only_admin_super_admin_or_team_lead_can_delete_or_restore(
             current_user=facilitator, session=AsyncMock()
         )
     assert exc3.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_upsert_course_default_jd_preserves_skills_and_filename_when_omitted(monkeypatch):
+    lead = _make_user(id=2, email="lead@example.com", name="Lead")
+    existing = SimpleNamespace(
+        course_id="1",
+        course_name="Full Stack",
+        job_description="Old description " * 5,
+        filename="old-jd.pdf",
+        required_skills=["Python", "SQL"],
+        preferred_skills=["FastAPI"],
+        updated_by_name="Lead",
+        updated_by_email="lead@example.com",
+        updated_at=datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc),
+    )
+
+    async def fake_upsert(**kwargs):
+        if kwargs.get("update_filename", True):
+            existing.filename = kwargs["filename"]
+        if kwargs.get("required_skills") is not None:
+            existing.required_skills = kwargs["required_skills"]
+        if kwargs.get("preferred_skills") is not None:
+            existing.preferred_skills = kwargs["preferred_skills"]
+        existing.job_description = kwargs["job_description"]
+        return existing
+
+    repo = SimpleNamespace(
+        get_course_default_jd=AsyncMock(return_value=existing),
+        upsert_course_default_jd=AsyncMock(side_effect=fake_upsert),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo)
+    monkeypatch.setattr(bulk_ats_routes, "_is_team_lead_for_jd", AsyncMock(return_value=True))
+    monkeypatch.setattr(bulk_ats_routes, "_get_course_member_recipient_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(bulk_ats_routes, "_emit_jd_notifications", AsyncMock())
+
+    body = UpsertCourseDefaultJDBody.model_validate(
+        {"jobDescription": "Updated JD text from approved request " * 3}
+    )
+    res = await upsert_course_default_description(
+        course_id="1",
+        payload=body,
+        current_user=lead,
+        session=SimpleNamespace(),
+    )
+    assert res["requiredSkills"] == ["Python", "SQL"]
+    assert res["preferredSkills"] == ["FastAPI"]
+    assert res["filename"] == "old-jd.pdf"
+
+
+@pytest.mark.asyncio
+async def test_super_admin_custom_jd_is_not_overwritten_on_create_batch(monkeypatch):
+    super_admin = _make_user(
+        id=99,
+        email="super@example.com",
+        name="Super Admin",
+        role="super_admin",
+        is_admin=True,
+        is_super_admin=True,
+    )
+    default_jd = SimpleNamespace(
+        course_id="1",
+        job_description="Course default JD " * 6,
+        required_skills=["Python"],
+        preferred_skills=[],
+    )
+    captured: dict = {}
+
+    async def fake_create_batch(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            id=501,
+            name=kwargs["name"],
+            role_name=kwargs["role_name"],
+            status="draft",
+            created_at=datetime.datetime.now(datetime.timezone.utc),
+            creator_name=kwargs["creator_name"],
+            creator_email=kwargs["creator_email"],
+            created_by=kwargs["created_by"],
+            course_id=kwargs["course_id"],
+            cohort_id=kwargs["cohort_id"],
+            course_name=kwargs["course_name"],
+            cohort_name=kwargs["cohort_name"],
+            jd_analysis={},
+            retention_until=datetime.datetime.now(datetime.timezone.utc),
+            rubric_version=1,
+            rubric_snapshot={},
+        )
+
+    repo = SimpleNamespace(
+        get_course_default_jd=AsyncMock(return_value=default_jd),
+        create_batch=fake_create_batch,
+        record_audit=AsyncMock(),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo)
+    monkeypatch.setattr(bulk_ats_routes, "_get_led_team_ids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_course_cohort_names",
+        AsyncMock(return_value=("Full Stack", None)),
+    )
+
+    custom_jd = "Super admin custom JD for this specific batch " * 3
+    res = await bulk_ats_routes.create_batch(
+        name="Custom Batch",
+        role_name="Backend",
+        creator_name="Super Admin",
+        creator_email="super@example.com",
+        role_description=custom_jd,
+        evaluation_intent="",
+        required_skills="Python",
+        preferred_skills="",
+        experience_mode="experienced",
+        retention_days=30,
+        job_profile_id=None,
+        require_project_links=None,
+        course_id="1",
+        cohort_id=None,
+        course_name=None,
+        cohort_name=None,
+        current_user=super_admin,
+        session=SimpleNamespace(),
+    )
+    assert res["id"] == 501
+    assert captured["role_description"] == custom_jd.strip()
+
+
+@pytest.mark.asyncio
+async def test_deleted_batch_blocked_in_authorized_helpers_and_handoff_load(monkeypatch):
+    from src.api.routes import bulk_ats_handoff
+
+    admin = _make_user(id=1, role="admin")
+    deleted_batch = SimpleNamespace(
+        id=99,
+        course_id="1",
+        cohort_id=None,
+        created_by=1,
+        deleted_at=datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc),
+    )
+    deleted_candidate = SimpleNamespace(id=501, batch_id=99, batch=deleted_batch)
+    repo = SimpleNamespace(
+        get_batch=AsyncMock(return_value=deleted_batch),
+        get_candidate=AsyncMock(return_value=deleted_candidate),
+    )
+
+    with pytest.raises(HTTPException) as exc1:
+        await bulk_ats_routes._get_authorized_batch(
+            repo, batch_id=99, current_user=admin
+        )
+    assert exc1.value.status_code == 404
+
+    # Restore / hard-delete path with allow_deleted=True still works
+    assert (
+        await bulk_ats_routes._get_authorized_batch(
+            repo, batch_id=99, current_user=admin, allow_deleted=True
+        )
+        is deleted_batch
+    )
+
+    with pytest.raises(HTTPException) as exc2:
+        await bulk_ats_routes._get_authorized_candidate(
+            repo, candidate_id=501, current_user=admin
+        )
+    assert exc2.value.status_code == 404
+
+    class _ScalarsResult:
+        def __init__(self, items):
+            self._items = items
+
+        def scalars(self):
+            return self._items
+
+    monkeypatch.setattr(
+        bulk_ats_handoff,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=([], [], set())),
+    )
+    fake_session = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([SimpleNamespace(id=501, batch_id=99)]),
+                _ScalarsResult([deleted_batch]),
+            ]
+        )
+    )
+    with pytest.raises(HTTPException) as exc3:
+        await bulk_ats_handoff.load(fake_session, [501], admin)
+    assert exc3.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_resolve_course_jd_request_rejects_non_pending_and_out_of_scope(monkeypatch):
+    lead = _make_user(
+        id=20,
+        role="recruiter",
+        bulk_ats_course_ids=["1"],
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "_require_team_lead_for_jd", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=(["1"], [], set())),
+    )
+
+    already_resolved = SimpleNamespace(
+        id=11,
+        course_id="1",
+        status="approved",
+        requested_by=5,
+    )
+    repo_resolved = SimpleNamespace(
+        get_course_jd_request=AsyncMock(return_value=already_resolved),
+        resolve_course_jd_request=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo_resolved
+    )
+
+    with pytest.raises(HTTPException) as exc1:
+        await bulk_ats_routes.resolve_course_jd_change_request(
+            request_id=11,
+            payload=bulk_ats_routes.ResolveCourseJDChangeRequestBody(status="rejected"),
+            current_user=lead,
+            session=SimpleNamespace(),
+        )
+    assert exc1.value.status_code == 409
+    repo_resolved.resolve_course_jd_request.assert_not_awaited()
+
+    other_course_pending = SimpleNamespace(
+        id=12,
+        course_id="2",
+        status="pending",
+        requested_by=5,
+    )
+    repo_other = SimpleNamespace(
+        get_course_jd_request=AsyncMock(return_value=other_course_pending),
+        resolve_course_jd_request=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        bulk_ats_routes, "BulkATSCRUDRepository", lambda _s: repo_other
+    )
+    with pytest.raises(HTTPException) as exc2:
+        await bulk_ats_routes.resolve_course_jd_change_request(
+            request_id=12,
+            payload=bulk_ats_routes.ResolveCourseJDChangeRequestBody(status="approved"),
+            current_user=lead,
+            session=SimpleNamespace(),
+        )
+    assert exc2.value.status_code == 403
+    repo_other.resolve_course_jd_request.assert_not_awaited()

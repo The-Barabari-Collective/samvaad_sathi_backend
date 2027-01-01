@@ -412,3 +412,199 @@ async def test_team_lead_can_manage_only_led_team_members(monkeypatch):
     with pytest.raises(HTTPException) as exc_admin:
         await set_bulk_ats_staff_role(admin_payload, current_user=lead, session=None)
     assert exc_admin.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_per_course_batch_scoping_allows_all_batches_in_other_selected_course(monkeypatch):
+    # Course "1" has NO specific batch selected -> all batches in Course "1" allowed.
+    # Course "2" has batch 20 selected -> only batch 20 allowed in Course "2".
+    staff = _make_user(
+        id=30,
+        role="recruiter",
+        bulk_ats_course_ids=["1", "2"],
+        bulk_ats_cohort_ids=[20],
+    )
+    batch_course1_with_cohort = _make_batch(id=101, course_id="1", cohort_id=11, created_by=999)
+    batch_course2_allowed = _make_batch(id=102, course_id="2", cohort_id=20, created_by=999)
+    batch_course2_blocked = _make_batch(id=103, course_id="2", cohort_id=21, created_by=999)
+
+    monkeypatch.setattr(
+        bulk_ats_routes,
+        "_resolve_cohort_course_map",
+        AsyncMock(return_value={20: "2"}),
+    )
+
+    repo = SimpleNamespace(
+        session=SimpleNamespace(),
+        get_batch=AsyncMock(
+            side_effect=lambda bid: {
+                101: batch_course1_with_cohort,
+                102: batch_course2_allowed,
+                103: batch_course2_blocked,
+            }[bid]
+        ),
+        list_batches=AsyncMock(return_value=[batch_course1_with_cohort, batch_course2_allowed]),
+        decision_counts=AsyncMock(return_value={101: {"total": 0}, 102: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    assert await _get_authorized_batch(repo, batch_id=101, current_user=staff) is batch_course1_with_cohort
+    assert await _get_authorized_batch(repo, batch_id=102, current_user=staff) is batch_course2_allowed
+    with pytest.raises(HTTPException) as exc:
+        await _get_authorized_batch(repo, batch_id=103, current_user=staff)
+    assert exc.value.status_code == 403
+
+    listed = await list_batches(current_user=staff, session=repo.session)
+    assert [b["id"] for b in listed] == [101, 102]
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id=None,
+        cohort_id=None,
+        allowed_course_ids=["1", "2"],
+        allowed_cohort_ids=[20],
+        all_batches_course_ids=["1"],
+        limit=50,
+        offset=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_people_and_access_course_fallback_enforced_in_backend(monkeypatch):
+    from src.services import course_access
+
+    staff = _make_user(
+        id=31,
+        role="recruiter",
+        bulk_ats_course_ids=None,
+        bulk_ats_cohort_ids=None,
+    )
+    allowed_batch = _make_batch(id=201, course_id="7", cohort_id=70, created_by=999)
+    blocked_batch = _make_batch(id=202, course_id="8", cohort_id=80, created_by=999)
+
+    monkeypatch.setattr(
+        course_access,
+        "grants_for",
+        AsyncMock(return_value=[SimpleNamespace(course_ids={"7"}, colleges=None)]),
+    )
+    fake_session = SimpleNamespace(execute=AsyncMock())
+    repo = SimpleNamespace(
+        session=fake_session,
+        get_batch=AsyncMock(
+            side_effect=lambda bid: allowed_batch if bid == 201 else blocked_batch
+        ),
+        list_batches=AsyncMock(return_value=[allowed_batch]),
+        decision_counts=AsyncMock(return_value={201: {"total": 0}}),
+    )
+    monkeypatch.setattr(bulk_ats_routes, "BulkATSCRUDRepository", lambda _session: repo)
+
+    assert await _get_authorized_batch(repo, batch_id=201, current_user=staff) is allowed_batch
+    with pytest.raises(HTTPException) as exc:
+        await _get_authorized_batch(repo, batch_id=202, current_user=staff)
+    assert exc.value.status_code == 403
+
+    listed = await list_batches(current_user=staff, session=fake_session)
+    assert [b["id"] for b in listed] == [201]
+    repo.list_batches.assert_awaited_once_with(
+        created_by=None,
+        visible_to=None,
+        course_id=None,
+        cohort_id=None,
+        allowed_course_ids=["7"],
+        allowed_cohort_ids=[],
+        limit=50,
+        offset=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_handoff_load_enforces_course_and_batch_scope(monkeypatch):
+    from src.api.routes import bulk_ats_handoff
+
+    staff = _make_user(
+        id=41,
+        role="recruiter",
+        bulk_ats_course_ids=["1"],
+        bulk_ats_cohort_ids=[10],
+    )
+    in_scope_batch = _make_batch(id=101, course_id="1", cohort_id=10)
+    out_of_scope_batch = _make_batch(id=102, course_id="2", cohort_id=20)
+    c1 = SimpleNamespace(id=1001, batch_id=101)
+    c2 = SimpleNamespace(id=1002, batch_id=102)
+
+    class _ScalarsResult:
+        def __init__(self, items):
+            self._items = items
+
+        def scalars(self):
+            return self._items
+
+    monkeypatch.setattr(
+        bulk_ats_handoff,
+        "_resolve_user_bulk_ats_scope",
+        AsyncMock(return_value=(["1"], [10], set())),
+    )
+
+    # Out-of-scope candidate -> 403
+    fake_session_blocked = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([c2]),
+                _ScalarsResult([out_of_scope_batch]),
+            ]
+        )
+    )
+    with pytest.raises(HTTPException) as exc:
+        await bulk_ats_handoff.load(fake_session_blocked, [1002], staff)
+    assert exc.value.status_code == 403
+
+    # In-scope candidate -> succeeds
+    fake_session_ok = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=[
+                _ScalarsResult([c1]),
+                _ScalarsResult([in_scope_batch]),
+            ]
+        )
+    )
+    loaded = await bulk_ats_handoff.load(fake_session_ok, [1001], staff)
+    assert loaded == [c1]
+
+
+def test_courses_with_all_batches_fails_closed_when_any_batch_unmatched():
+    # Batch 7 (courseA) is missing from cohort_course_map while batch 8 (courseB) is present.
+    # Must fail closed and return [] so courseA does not open in full.
+    all_batches = bulk_ats_routes._courses_with_all_batches(
+        allowed_course_ids=["courseA", "courseB"],
+        allowed_cohort_ids=[7, 8],
+        cohort_course_map={8: "courseB"},
+    )
+    assert all_batches == []
+
+    other_batch_in_course_a = _make_batch(id=301, course_id="courseA", cohort_id=99)
+    chosen_batch_in_course_a = _make_batch(id=302, course_id="courseA", cohort_id=7)
+    assert (
+        bulk_ats_routes._batch_matches_scope(
+            other_batch_in_course_a,
+            allowed_course_ids=["courseA", "courseB"],
+            allowed_cohort_ids=[7, 8],
+            all_batches_course_ids=all_batches,
+        )
+        is False
+    )
+    assert (
+        bulk_ats_routes._batch_matches_scope(
+            chosen_batch_in_course_a,
+            allowed_course_ids=["courseA", "courseB"],
+            allowed_cohort_ids=[7, 8],
+            all_batches_course_ids=all_batches,
+        )
+        is True
+    )
+
+    # When every chosen batch is matched, courses with no chosen batch remain open in full.
+    assert bulk_ats_routes._courses_with_all_batches(
+        allowed_course_ids=["courseA", "courseB"],
+        allowed_cohort_ids=[8],
+        cohort_course_map={8: "courseB"},
+    ) == ["courseA"]
